@@ -70,6 +70,44 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
         end
 
+        # NextLA's own tiled kernel: the fused symmetric tile load, alone and as
+        # the leaves under GEMM_ADD! off the diagonal. Sizes straddle TILE_DIM
+        # (32) so partial tiles and the mirror across a tile edge are both hit.
+        @testset "[$name] SYMM_KERNEL! / psymm!(kernel=true) $T side=$side uplo=$uplo" for T in types,
+                                                                                          side in ('L', 'R'),
+                                                                                          uplo in ('L', 'U')
+            S, B, C = _symm_case(T, side, 45, 37)
+            alpha, beta = T(1.25), T(-0.5)
+            expected = _symm_expected(side, alpha, S, B, beta, C)
+            Ad = _to_backend(AT, _symm_poisoned(uplo, S))
+            Bd = _to_backend(AT, copy(B))
+
+            Cd = _to_backend(AT, copy(C))
+            NextLA.SYMM_KERNEL!(side, uplo, alpha, Ad, Bd, beta, Cd); sync(Cd)
+            @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
+
+            Cd = _to_backend(AT, copy(C))
+            NextLA.psymm!(side, uplo, alpha, Ad, Bd, beta, Cd, 8; kernel = true); sync(Cd)
+            @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
+        end
+
+        @testset "[$name] SYMM_KERNEL! beta=0 and Float16" begin
+            S, B, _ = _symm_case(Float32, 'L', 33, 5)
+            Cd = _to_backend(AT, fill(NaN32, 33, 5))
+            NextLA.SYMM_KERNEL!('L', 'U', 1f0, _to_backend(AT, _symm_poisoned('U', S)),
+                                _to_backend(AT, B), 0f0, Cd); sync(Cd)
+            @test isapprox(Array(Cd), S * B; rtol = _symm_tol(Float32))
+
+            # All-Float16 accumulates in Float32: closer to the Float32 answer
+            # than Float16 summation would get at k = 300.
+            S, B, C = _symm_case(Float16, 'L', 300, 4)
+            expected = Float32.(S) * Float32.(B) + Float32.(C)
+            Cd = _to_backend(AT, copy(C))
+            NextLA.SYMM_KERNEL!('L', 'L', Float16(1), _to_backend(AT, _symm_poisoned('L', S)),
+                                _to_backend(AT, B), Float16(1), Cd); sync(Cd)
+            @test isapprox(Float32.(Array(Cd)), expected; rtol = 2f-3)
+        end
+
         @testset "[$name] alpha and beta edge cases" begin
             S, B, C = _symm_case(Float32, 'L', 6, 4)
             Ad = _to_backend(AT, _symm_poisoned('L', S))
