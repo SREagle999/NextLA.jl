@@ -9,12 +9,6 @@ export symm!, psymm!, SYMM_KERNEL!
 # xSYMM contract. The opposite triangle of A is never used, so it may hold
 # anything, NaN included.
 #
-# How fast libraries do it, and what this file takes from them:
-#
-#  - Reference BLAS (dsymm.f) runs a triple loop. For each column of C it walks
-#    the stored triangle once, adding each off-diagonal A[i,k] twice: once as
-#    A[i,k] and once as its mirror A[k,i]. That is right, but it runs at
-#    level-2 speed.
 #  - GotoBLAS/OpenBLAS and BLIS reduce SYMM to GEMM. The only SYMM-specific
 #    code is the packing routine: when a panel of A is copied into the
 #    contiguous buffer the micro-kernel reads, the missing triangle is filled
