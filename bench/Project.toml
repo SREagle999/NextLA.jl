@@ -1,0 +1,14 @@
+[deps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+NextLA = "d37ed344-79c4-486d-9307-6d11355a15a3"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+
+[sources]
+NextLA = {path = ".."}
+
+[compat]
+# NextLA needs KernelAbstractions 0.9; CUDA 6 needs 0.10.
+CUDA = "5"

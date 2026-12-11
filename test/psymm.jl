@@ -1,4 +1,4 @@
-# symm! and psymm!.
+# symm!.
 #
 # SYMM's contract is that only the `uplo` triangle of A is read. Testing with a
 # symmetric A cannot tell a correct SYMM from a GEMM on A, so the unused
@@ -52,28 +52,9 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test Array(Bd) == B                # B is read-only
         end
 
-        # A small threshold forces several levels of recursion, odd splits
-        # included (13 -> 8 + 5 -> ...).
-        @testset "[$name] psymm! $T side=$side uplo=$uplo m=$m n=$n" for T in types,
-                                                                     side in ('L', 'R'),
-                                                                     uplo in ('L', 'U'),
-                                                                     (m, n) in ((13, 7), (16, 16), (5, 21))
-            S, B, C = _symm_case(T, side, m, n)
-            alpha, beta = T(0.75), T(2)
-            expected = _symm_expected(side, alpha, S, B, beta, C)
-
-            Ad = _to_backend(AT, _symm_poisoned(uplo, S))
-            Bd = _to_backend(AT, copy(B))
-            Cd = _to_backend(AT, copy(C))
-            NextLA.psymm!(side, uplo, alpha, Ad, Bd, beta, Cd, 4)
-            sync(Cd)
-            @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
-        end
-
-        # NextLA's own tiled kernel: the fused symmetric tile load, alone and as
-        # the leaves under GEMM_ADD! off the diagonal. Sizes straddle TILE_DIM
-        # (32) so partial tiles and the mirror across a tile edge are both hit.
-        @testset "[$name] SYMM_KERNEL! / psymm! across tiles $T side=$side uplo=$uplo" for T in types,
+        # Sizes straddle TILE_DIM (32), so partial tiles and the mirror across a tile
+        # edge are both hit.
+        @testset "[$name] SYMM_KERNEL! across tiles $T side=$side uplo=$uplo" for T in types,
                                                                                           side in ('L', 'R'),
                                                                                           uplo in ('L', 'U')
             S, B, C = _symm_case(T, side, 45, 37)
@@ -84,10 +65,6 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
 
             Cd = _to_backend(AT, copy(C))
             NextLA.SYMM_KERNEL!(side, uplo, alpha, Ad, Bd, beta, Cd); sync(Cd)
-            @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
-
-            Cd = _to_backend(AT, copy(C))
-            NextLA.psymm!(side, uplo, alpha, Ad, Bd, beta, Cd, 8); sync(Cd)
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
         end
 
@@ -124,16 +101,15 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test Array(Cd) ≈ 3f0 * C
 
             Cd = _to_backend(AT, copy(C))
-            NextLA.psymm!('L', 'L', 0f0, Ad, Bd, 0f0, Cd); sync(Cd)
+            NextLA.symm!('L', 'L', 0f0, Ad, Bd, 0f0, Cd); sync(Cd)
             @test all(iszero, Array(Cd))
 
-            # beta == 0 through the recursion, on both sides: each half of C has a
-            # first write that must clear its NaN.
+            # beta == 0 again, across tiles and on both sides.
             for side in ('L', 'R')
                 S, B, _ = _symm_case(Float32, side, 45, 37)
                 Cd = _to_backend(AT, fill(NaN32, 45, 37))
-                NextLA.psymm!(side, 'L', 1f0, _to_backend(AT, _symm_poisoned('L', S)),
-                              _to_backend(AT, B), 0f0, Cd, 8); sync(Cd)
+                NextLA.symm!(side, 'L', 1f0, _to_backend(AT, _symm_poisoned('L', S)),
+                             _to_backend(AT, B), 0f0, Cd); sync(Cd)
                 @test isapprox(Array(Cd), side == 'L' ? S * B : B * S;
                                rtol = _symm_tol(Float32))
             end
@@ -148,7 +124,7 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             Ad = _to_backend(AT, big)
             Bd = _to_backend(AT, copy(B))
             Cd = _to_backend(AT, copy(C))
-            NextLA.psymm!('R', 'U', 1f0, @view(Ad[3:8, 2:7]), Bd, 1f0, Cd, 2)
+            NextLA.symm!('R', 'U', 1f0, @view(Ad[3:8, 2:7]), Bd, 1f0, Cd)
             sync(Cd)
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(Float32))
         end
@@ -173,7 +149,6 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test_throws DimensionMismatch NextLA.symm!('R', 'L', 1f0, A, B, 0f0, C)
             @test_throws DimensionMismatch NextLA.symm!('L', 'L', 1f0, A, B,
                                                         0f0, _to_backend(AT, rand(Float32, 4, 4)))
-            @test_throws ArgumentError NextLA.psymm!('L', 'L', 1f0, A, B, 0f0, C, 0)
         end
     end
 
@@ -181,16 +156,13 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
         # Negative column strides, which BLAS cannot take.
         S, B, C = _symm_case(Float64, 'L', 9, 6)
         A = _symm_poisoned('L', S)
-        for f! in (NextLA.symm!, (args...) -> NextLA.psymm!(args..., 4))
-            D = copy(C)
-            f!('L', 'L', 1.5, A, view(B, :, 6:-1:1), -0.5, view(D, :, 6:-1:1))
-            @test D ≈ 1.5 * S * B - 0.5 * C
-        end
+        D = copy(C)
+        NextLA.symm!('L', 'L', 1.5, A, view(B, :, 6:-1:1), -0.5, view(D, :, 6:-1:1))
+        @test D ≈ 1.5 * S * B - 0.5 * C
     end
 
     @testset "rejects non-isbits element types" begin
         A = big.(rand(4, 4)); B = big.(rand(4, 3)); C = big.(rand(4, 3))
         @test_throws ArgumentError NextLA.symm!('L', 'L', 1, A, B, 0, C)
-        @test_throws ArgumentError NextLA.psymm!('L', 'L', 1, A, B, 0, C, 2)
     end
 end

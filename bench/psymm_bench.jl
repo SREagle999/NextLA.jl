@@ -1,0 +1,109 @@
+# Speed of NextLA's KernelAbstractions SYMM on CUDA, against cuBLAS.
+#
+#   julia --project=bench bench/psymm_bench.jl      (on a GPU node)
+#
+# Settings, as environment variables:
+#   BENCH_SIZES       n for n×n problems       (512,1024,2048,4096,8192)
+#   BENCH_THRESHOLDS  psymm! base-case sizes   (128,256,512,1024)
+#   BENCH_TYPES       element types            (Float32)
+#   BENCH_SIDES       L and/or R               (L,R)
+#   BENCH_SECONDS     sampling time per row    (1.0)
+#   BENCH_CSV         output file              (bench/results/psymm_<time>.csv)
+#
+# GEMM_ADD! is the reference that matters for the KA code: it is the same tiled
+# kernel without the mirrored load, so symm!/GEMM_ADD! is the cost of symmetry.
+
+using NextLA, CUDA, LinearAlgebra, Printf
+using Dates: now, format
+
+_list(key, default) = String.(strip.(split(get(ENV, key, default), ',')))
+const SIZES      = parse.(Int, _list("BENCH_SIZES", "512,1024,2048,4096,8192"))
+const THRESHOLDS = parse.(Int, _list("BENCH_THRESHOLDS", "128,256,512,1024"))
+const TYPES      = [getfield(Base, Symbol(t)) for t in _list("BENCH_TYPES", "Float32")]
+const SIDES      = first.(_list("BENCH_SIDES", "L,R"))
+const SECONDS    = parse(Float64, get(ENV, "BENCH_SECONDS", "1.0"))
+const CSV        = get(ENV, "BENCH_CSV") do
+    joinpath(@__DIR__, "results", "psymm_$(format(now(), "yyyymmdd_HHMMSS")).csv")
+end
+
+# Seconds per call. One untimed call compiles; each sample waits for the GPU,
+# since a launch returns before the work is done.
+function sample(f)
+    f(); CUDA.synchronize()
+    times = Float64[]
+    start = time_ns()
+    while length(times) < 3 || (time_ns() - start < SECONDS * 1e9 && length(times) < 200)
+        CUDA.synchronize()
+        t = time_ns()
+        f()
+        CUDA.synchronize()
+        push!(times, (time_ns() - t) / 1e9)
+    end
+    return sort!(times)
+end
+
+relerr(X, Y) = norm(X .- Y) / norm(Y)
+
+function run_case(io, ::Type{T}, side, n) where {T}
+    CUDA.seed!(1)
+    R = CUDA.rand(T, n, n)
+    A = R .+ transpose(R)
+    CUDA.unsafe_free!(R)
+    B = CUDA.rand(T, n, n)
+    C = CUDA.zeros(T, n, n)
+    X, Y = side == 'L' ? (A, B) : (B, A)
+    uplo, α, β = 'L', one(T), zero(T)
+
+    ref = CUDA.zeros(T, n, n)
+    CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, ref)
+
+    # name, threshold, call, whether C should equal ref (GEMM_ADD! accumulates)
+    cases = Any[
+        ("cuBLAS symm!", 0, () -> CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, C), true),
+        ("cuBLAS gemm!", 0, () -> CUDA.CUBLAS.gemm!('N', 'N', α, X, Y, β, C), true),
+        ("GEMM_ADD!", 0, () -> NextLA.GEMM_ADD!(X, Y, C), false),
+        ("symm!", 0, () -> NextLA.symm!(side, uplo, α, A, B, β, C), true),
+    ]
+    for th in THRESHOLDS
+        th < n && push!(cases, ("psymm!", th,
+            () -> NextLA.psymm!(side, uplo, α, A, B, β, C, th), true))
+    end
+
+    @printf("\n%s  side=%s  n=%d\n", T, side, n)
+    @printf("  %-14s %9s %12s %12s %10s %10s %9s\n",
+            "routine", "threshold", "min ms", "median ms", "GFLOP/s", "vs cuBLAS", "rel err")
+    flops = 2.0 * n^3
+    base = 0.0
+    for (name, th, f, checked) in cases
+        ts = sample(f)
+        tmin, tmed = ts[1], ts[cld(end, 2)]
+        base == 0 && (base = tmin)
+        err = checked ? Float64(relerr(C, ref)) : NaN
+        checked && !(err < sqrt(eps(real(T)))) && @warn "$name is WRONG, ignore its speed" err
+        @printf("  %-14s %9s %12.3f %12.3f %10.1f %9.2fx %9s\n", name,
+                th == 0 ? "-" : string(th), 1e3tmin, 1e3tmed, flops / tmin / 1e9,
+                tmin / base, checked ? @sprintf("%.1e", err) : "-")
+        println(io, join((T, side, n, name, th, tmin, tmed, length(ts),
+                          flops / tmin / 1e9, tmin / base, err), ','))
+        flush(io)
+    end
+    foreach(CUDA.unsafe_free!, (A, B, C, ref))
+    return nothing
+end
+
+function main()
+    CUDA.functional() || error("no working CUDA GPU here; run this on a GPU node")
+    println("GPU: ", CUDA.name(CUDA.device()), "   Julia ", VERSION,
+            "   CUDA.jl ", pkgversion(CUDA))
+    println("vs cuBLAS = time relative to cuBLAS symm!, lower is better")
+    mkpath(dirname(abspath(CSV)))
+    open(CSV, "w") do io
+        println(io, "type,side,n,routine,threshold,min_s,median_s,samples,gflops,vs_cublas_symm,rel_err")
+        for T in TYPES, side in SIDES, n in SIZES
+            run_case(io, T, side, n)
+        end
+    end
+    println("\nSaved ", CSV)
+end
+
+main()

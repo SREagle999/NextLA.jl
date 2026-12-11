@@ -1,9 +1,8 @@
-export symm!, psymm!, SYMM_KERNEL!
+export symm!, SYMM_KERNEL!
 
 # Symmetric matrix-matrix multiply, reading only the `uplo` triangle of A.
 # KernelAbstractions only: no BLAS or vendor library is called.
-#   symm!   one launch of the tiled kernel
-#   psymm!  recursive 2×2 split: GEMM_ADD! off the diagonal, symm! on it
+# symm! is one launch of the tiled kernel.
 
 # Validates and returns (m, n, k): C and B are m×n, A is k×k.
 # Thwese are based on previous files, although they may not be strictly necessary.
@@ -122,73 +121,6 @@ function SYMM_KERNEL!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
     return C
 end
 
-# C := alpha*X*Y + beta*C. GEMM_ADD! only accumulates, so beta is applied first.
-function _gemm_kernel!(C, X, Y, alpha, beta)
-    isone(beta) || _symm_scale!(beta, C)
-    return GEMM_ADD!(X, Y, C, alpha)
-end
-
-const PSYMM_PARALLEL_THRESHOLD = 2048
-
-# Recursive driver behind psymm!. Beta is applied only on the first write to each
-# half of C; the halves are disjoint, so they can run as separate tasks.
-function _psymm_impl!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
-                      B::AbstractMatrix, beta, C::AbstractMatrix,
-                      threshold::Int, parallel::Bool)
-    k = size(A, 1)
-    if k <= threshold
-        symm!(side, uplo, alpha, A, B, beta, C)
-        return C
-    end
-
-    k1 = _rec_split(k)
-    r1, r2 = 1:k1, (k1 + 1):k
-    A11 = view(A, r1, r1)
-    A22 = view(A, r2, r2)
-    # One is stored, the other is its lazy transpose. Neither is copied.
-    A21 = uplo == 'L' ? view(A, r2, r1) : transpose(view(A, r1, r2))
-    A12 = uplo == 'L' ? transpose(view(A, r2, r1)) : view(A, r1, r2)
-
-    spawn = parallel && k1 >= PSYMM_PARALLEL_THRESHOLD
-
-    if side == 'L'
-        B1, B2 = view(B, r1, :), view(B, r2, :)
-        C1, C2 = view(C, r1, :), view(C, r2, :)
-        top = () -> begin
-            _psymm_impl!(side, uplo, alpha, A11, B1, beta, C1, threshold, parallel)
-            _gemm_kernel!(C1, A12, B2, alpha, true)
-        end
-        bottom = () -> begin
-            _gemm_kernel!(C2, A21, B1, alpha, beta)
-            _psymm_impl!(side, uplo, alpha, A22, B2, true, C2, threshold, parallel)
-        end
-    else
-        B1, B2 = view(B, :, r1), view(B, :, r2)
-        C1, C2 = view(C, :, r1), view(C, :, r2)
-        top = () -> begin
-            _psymm_impl!(side, uplo, alpha, A11, B1, beta, C1, threshold, parallel)
-            _gemm_kernel!(C1, B2, A21, alpha, true)
-        end
-        bottom = () -> begin
-            _gemm_kernel!(C2, B1, A12, alpha, beta)
-            _psymm_impl!(side, uplo, alpha, A22, B2, true, C2, threshold, parallel)
-        end
-    end
-
-    if spawn
-        @sync begin
-            Threads.@spawn top()
-            Threads.@spawn bottom()
-        end
-    else
-        top()
-        bottom()
-    end
-    return C
-end
-
-const SYMM_BLOCK_SIZE = 256
-
 """
     symm!(side, uplo, alpha, A, B, beta, C) -> C
 
@@ -206,26 +138,4 @@ Element types must be isbits. Does not synchronize.
 function symm!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
                B::AbstractMatrix, beta, C::AbstractMatrix)
     return SYMM_KERNEL!(side, uplo, alpha, A, B, beta, C)
-end
-
-"""
-    psymm!(side, uplo, alpha, A, B, beta, C, threshold=256; parallel=true) -> C
-
-Recursive SYMM with the same contract as [`symm!`](@ref). Splits `A` 2×2, runs the
-off-diagonal products through `GEMM_ADD!`, and recurses on the diagonal blocks
-down to `symm!` at `threshold`.
-
-With `parallel = true` on the CPU, the two halves of `C` run as separate tasks
-while the split is at least `PSYMM_PARALLEL_THRESHOLD`.
-"""
-function psymm!(side::Char, uplo::Char, alpha, A::AbstractMatrix, B::AbstractMatrix,
-                beta, C::AbstractMatrix, threshold::Int = SYMM_BLOCK_SIZE;
-                parallel::Bool = true)
-    threshold >= 1 || throw(ArgumentError("threshold must be positive, got $threshold"))
-    m, n, _ = _symm_dims(side, uplo, A, B, C)
-    (m == 0 || n == 0) && return C
-    iszero(alpha) && return _symm_scale!(beta, C)
-    cpu = KernelAbstractions.get_backend(C) isa KernelAbstractions.CPU
-    par = parallel && cpu && Threads.nthreads() > 1
-    return _psymm_impl!(side, uplo, alpha, A, B, beta, C, threshold, par)
 end
