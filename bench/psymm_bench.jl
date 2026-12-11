@@ -4,7 +4,6 @@
 #
 # Settings, as environment variables:
 #   BENCH_SIZES       n for n×n problems       (512,1024,2048,4096,8192)
-#   BENCH_THRESHOLDS  psymm! base-case sizes   (128,256,512,1024)
 #   BENCH_TYPES       element types            (Float32)
 #   BENCH_SIDES       L and/or R               (L,R)
 #   BENCH_SECONDS     sampling time per row    (1.0)
@@ -18,7 +17,6 @@ using Dates: now, format
 
 _list(key, default) = String.(strip.(split(get(ENV, key, default), ',')))
 const SIZES      = parse.(Int, _list("BENCH_SIZES", "512,1024,2048,4096,8192"))
-const THRESHOLDS = parse.(Int, _list("BENCH_THRESHOLDS", "128,256,512,1024"))
 const TYPES      = [getfield(Base, Symbol(t)) for t in _list("BENCH_TYPES", "Float32")]
 const SIDES      = first.(_list("BENCH_SIDES", "L,R"))
 const SECONDS    = parse(Float64, get(ENV, "BENCH_SECONDS", "1.0"))
@@ -57,28 +55,30 @@ function run_case(io, ::Type{T}, side, n) where {T}
     ref = CUDA.zeros(T, n, n)
     CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, ref)
 
-    # name, threshold, call, whether C should equal ref (GEMM_ADD! accumulates)
+    # OpenBLAS on the host: SYMM is BLAS, so this is the CPU/LAPACK-side reference.
+    hA, hB, hC = Array(A), Array(B), zeros(T, n, n)
+
+    # name, threshold (always 0; keeps the CSV columns), call, and the output that
+    # should equal ref (nothing for GEMM_ADD!, which accumulates)
     cases = Any[
-        ("cuBLAS symm!", 0, () -> CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, C), true),
-        ("cuBLAS gemm!", 0, () -> CUDA.CUBLAS.gemm!('N', 'N', α, X, Y, β, C), true),
-        ("GEMM_ADD!", 0, () -> NextLA.GEMM_ADD!(X, Y, C), false),
-        ("symm!", 0, () -> NextLA.symm!(side, uplo, α, A, B, β, C), true),
+        ("cuBLAS symm!", 0, () -> CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, C), C),
+        ("cuBLAS gemm!", 0, () -> CUDA.CUBLAS.gemm!('N', 'N', α, X, Y, β, C), C),
+        ("GEMM_ADD!", 0, () -> NextLA.GEMM_ADD!(X, Y, C), nothing),
+        ("symm!", 0, () -> NextLA.symm!(side, uplo, α, A, B, β, C), C),
+        ("CPU BLAS symm!", 0, () -> BLAS.symm!(side, uplo, α, hA, hB, β, hC), hC),
     ]
-    for th in THRESHOLDS
-        th < n && push!(cases, ("psymm!", th,
-            () -> NextLA.psymm!(side, uplo, α, A, B, β, C, th), true))
-    end
 
     @printf("\n%s  side=%s  n=%d\n", T, side, n)
     @printf("  %-14s %9s %12s %12s %10s %10s %9s\n",
             "routine", "threshold", "min ms", "median ms", "GFLOP/s", "vs cuBLAS", "rel err")
     flops = 2.0 * n^3
     base = 0.0
-    for (name, th, f, checked) in cases
+    for (name, th, f, out) in cases
         ts = sample(f)
         tmin, tmed = ts[1], ts[cld(end, 2)]
         base == 0 && (base = tmin)
-        err = checked ? Float64(relerr(C, ref)) : NaN
+        checked = out !== nothing
+        err = checked ? Float64(relerr(CuArray(out), ref)) : NaN
         checked && !(err < sqrt(eps(real(T)))) && @warn "$name is WRONG, ignore its speed" err
         @printf("  %-14s %9s %12.3f %12.3f %10.1f %9.2fx %9s\n", name,
                 th == 0 ? "-" : string(th), 1e3tmin, 1e3tmed, flops / tmin / 1e9,
@@ -95,6 +95,8 @@ function main()
     CUDA.functional() || error("no working CUDA GPU here; run this on a GPU node")
     println("GPU: ", CUDA.name(CUDA.device()), "   Julia ", VERSION,
             "   CUDA.jl ", pkgversion(CUDA))
+    BLAS.set_num_threads(parse(Int, get(ENV, "SLURM_CPUS_PER_TASK", string(Sys.CPU_THREADS))))
+    println("CPU BLAS: ", BLAS.get_num_threads(), " threads on ", Sys.cpu_info()[1].model)
     println("vs cuBLAS = time relative to cuBLAS symm!, lower is better")
     mkpath(dirname(abspath(CSV)))
     open(CSV, "w") do io

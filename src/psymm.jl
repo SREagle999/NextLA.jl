@@ -85,7 +85,7 @@ end
         if I <= N && J <= M
             tmp = zero(TAcc)
             @simd for k in 1:TS
-                @inbounds tmp += tile1[i, k] * tile2[k, j]
+                @inbounds tmp = muladd(tile1[i, k], tile2[k, j], tmp)
             end
             outval[1] += tmp
         end
@@ -98,7 +98,7 @@ end
     if I <= N && J <= M
         acc = alpha * outval[1]
         # beta == 0 must not read C.
-        @inbounds C[I, J] = iszero(beta) ? acc : acc + beta * C[I, J]
+        @inbounds C[I, J] = iszero(beta) ? acc : muladd(beta, C[I, J], acc)
     end
 end
 

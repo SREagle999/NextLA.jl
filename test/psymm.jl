@@ -68,6 +68,23 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
         end
 
+        # Reference BLAS on the host (SYMM is BLAS; LAPACK has no routine for it). It
+        # has the same read-one-triangle contract, so both get the poisoned A.
+        # m != n, so a swapped dimension shows.
+        @testset "[$name] symm! matches BLAS $T side=$side uplo=$uplo m=$m n=$n" for T in types,
+                                                                     side in ('L', 'R'),
+                                                                     uplo in ('L', 'U'),
+                                                                     (m, n) in ((1, 1), (32, 64), (150, 131))
+            S, B, C = _symm_case(T, side, m, n)
+            A = _symm_poisoned(uplo, S)
+            alpha, beta = T(1.25), T(-0.5)
+            Cd = _to_backend(AT, copy(C))
+            NextLA.symm!(side, uplo, alpha, _to_backend(AT, A), _to_backend(AT, B), beta, Cd)
+            sync(Cd)
+            BLAS.symm!(side, uplo, alpha, A, B, beta, C)
+            @test isapprox(Array(Cd), C; rtol = test_rtol(T))
+        end
+
         @testset "[$name] SYMM_KERNEL! beta=0 and Float16" begin
             S, B, _ = _symm_case(Float32, 'L', 33, 5)
             Cd = _to_backend(AT, fill(NaN32, 33, 5))

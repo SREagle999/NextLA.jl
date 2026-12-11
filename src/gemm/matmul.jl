@@ -69,7 +69,7 @@ const TILE_DIM = 32
         if I <= N && J <= M
             tmp = zero(TAcc)
             @simd for k in 1:TILE_DIM
-                @inbounds tmp += tile1[i, k] * tile2[k, j]
+                @inbounds tmp = muladd(tile1[i, k], tile2[k, j], tmp)
             end
             outval[1] += tmp
         end
@@ -80,7 +80,7 @@ const TILE_DIM = 32
     I = (gi - 1) * TILE_DIM + i
     J = (gj - 1) * TILE_DIM + j
     if I <= N && J <= M
-        @inbounds output[I, J] += alpha * outval[1]
+        @inbounds output[I, J] = muladd(alpha, outval[1], output[I, J])
     end
 end
 
