@@ -84,12 +84,38 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
         end
 
+        # The overlapped kernel alternates two buffers, so k runs over both parities
+        # of the tile count (16 a tile) and both sides of each edge. Forced, since it
+        # is never picked on the CPU and only for some sizes on a GPU.
+        @testset "[$name] SYMM_KERNEL! overlap regs=$regs $T side=$side uplo=$uplo" for regs in (2, 4, 8),
+                                                                               T in types,
+                                                                               side in ('L', 'R'),
+                                                                               uplo in ('L', 'U')
+            NextLA._symm_overlap_fits(T, regs) || continue     # rejected, see below
+            @testset for k in (1, 15, 16, 17, 32, 33, 48, 49, 64, 80), o in (3, 130)
+                m, n = side == 'L' ? (k, o) : (o, k)
+                S, B, C = _symm_case(T, side, m, n)
+                A = _symm_poisoned(uplo, S)
+                alpha, beta = T(1.25), T(-0.5)
+                Cd = _to_backend(AT, copy(C))
+                Cn = _to_backend(AT, fill(T(NaN), m, n))        # beta = 0 must not read C
+                for (b, D) in ((beta, Cd), (zero(T), Cn))
+                    NextLA.SYMM_KERNEL!(side, uplo, alpha, _to_backend(AT, A), _to_backend(AT, B),
+                                        b, D; regs, overlap = true); sync(D)
+                    expected = BLAS.symm!(side, uplo, alpha, A, B, b, copy(C))
+                    @test isapprox(Array(D), expected; rtol = test_rtol(T))
+                end
+            end
+        end
+
         @testset "[$name] SYMM_KERNEL! rejects bad regs" begin
             A, B, C = (_to_backend(AT, rand(Float32, 4, 4)) for _ in 1:3)
             @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1f0, A, B, 0f0, C; regs = 3)
             if f64
                 A, B, C = (_to_backend(AT, rand(ComplexF64, 4, 4)) for _ in 1:3)
                 @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1, A, B, 0, C; regs = 8)
+                @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1, A, B, 0, C;
+                                                               regs = 4, overlap = true)
             end
         end
 
@@ -192,6 +218,17 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test_throws DimensionMismatch NextLA.symm!('L', 'L', 1f0, A, B,
                                                         0f0, _to_backend(AT, rand(Float32, 4, 4)))
         end
+    end
+
+    @testset "overlap choice" begin
+        gpu, cpu = nothing, KernelAbstractions.CPU()           # anything not a CPU
+        @test NextLA._symm_overlap(gpu, Float32, 'L', 512, 2)
+        @test NextLA._symm_overlap(gpu, Float32, 'L', 1024, 4)
+        @test !NextLA._symm_overlap(gpu, Float32, 'L', 8192, 8)
+        @test !NextLA._symm_overlap(gpu, Float32, 'R', 2048, 8)
+        @test NextLA._symm_overlap(gpu, Float32, 'R', 4096, 8)
+        @test !NextLA._symm_overlap(gpu, ComplexF64, 'R', 8192, 4)   # does not fit
+        @test !NextLA._symm_overlap(cpu, Float32, 'R', 8192, 2)
     end
 
     @testset "CPU reversed views" begin
