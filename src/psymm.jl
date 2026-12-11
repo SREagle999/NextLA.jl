@@ -95,7 +95,7 @@ Indices are recomputed after each @synchronize because plain locals do not
 survive one on the CPU backend."""
 @kernel function symm_kernel!(
     C, @Const(A), @Const(B), N::Int, K::Int, M::Int, ::Type{TAcc}, alpha, beta,
-    ::Val{left}, ::Val{lower}, Val{R}
+    ::Val{left}, ::Val{lower}, ::Val{R}
 ) where {TAcc, left, lower, R}::
 
     gi, gj = @index(Group, NTuple)
@@ -108,12 +108,12 @@ survive one on the CPU backend."""
     @inbounds acc[1] = _symm_zeros(TAcc, Val(R * R))
 
     for t in 0:(cld(K, SYMM_WG) - 1)
-        I0 = (gi - 1) * R * SYMM_WG + i
+        I0 = (gi - 1) * R * SYMM_WG + i # tile up the matrix with representative points
         J0 = (gj - 1) * R * SYMM_WG + j
 
         k1 = t * SYMM_WG + j
-        for r in 0:(R - 1)
-            I = I0 + r * SYMM_WG
+        for r in 0:(R - 1) # run through all rows
+            I = I0 + r * SYMM_WG # access each element within the tile row
             @inbounds tile1[i + r * SYMM_WG, j] = (I <= N && k1 <= K) ?
                 TAcc(left ? _sym_at(A, I, k1, lower) : B[I, k1]) : zero(TAcc)
         end
@@ -138,12 +138,10 @@ survive one on the CPU backend."""
 end
 
 # Workgroups below which a GPU runs short of work and a smaller R is faster.
-# Measured on an L40S (142 compute units): R = 2 wins at n = 512, 4 at 1000 and 8
-# from 2048.
 const SYMM_MIN_GROUPS = 256
 
 # The largest R that keeps the device busy. R = 8 needs 64 accumulators per
-# work-item, too many registers for elements over 4 bytes; nor does it suit a CPU.
+# work-item, too many registers for elements over 4 bytes.
 function _symm_regs(backend, ::Type{T}, m::Int, n::Int) where {T}
     rmax = sizeof(T) <= 4 && !(backend isa KernelAbstractions.CPU) ? 8 : 4 # check [that backend is a] GPU
     for R in (8, 4)
