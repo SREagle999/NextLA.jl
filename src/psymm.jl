@@ -6,6 +6,7 @@ export symm!, psymm!, SYMM_KERNEL!
 #   psymm!  recursive 2×2 split: GEMM_ADD! off the diagonal, symm! on it
 
 # Validates and returns (m, n, k): C and B are m×n, A is k×k.
+# Thwese are based on previous files, although they may not be strictly necessary.
 @inline function _symm_dims(side::Char, uplo::Char, A::AbstractMatrix,
                             B::AbstractMatrix, C::AbstractMatrix)
     (side == 'L' || side == 'R') || throw(ArgumentError("Unsupported side flag `$side`"))
