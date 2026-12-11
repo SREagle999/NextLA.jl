@@ -96,7 +96,7 @@ survive one on the CPU backend."""
 @kernel function symm_kernel!(
     C, @Const(A), @Const(B), N::Int, K::Int, M::Int, ::Type{TAcc}, alpha, beta,
     ::Val{left}, ::Val{lower}, ::Val{R}
-) where {TAcc, left, lower, R}::
+) where {TAcc, left, lower, R}
 
     gi, gj = @index(Group, NTuple)
     i,  j  = @index(Local, NTuple)
