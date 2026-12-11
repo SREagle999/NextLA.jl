@@ -65,7 +65,6 @@ function run_case(io, ::Type{T}, side, n) where {T}
         ("cuBLAS gemm!", 0, () -> CUDA.CUBLAS.gemm!('N', 'N', α, X, Y, β, C), C),
         ("GEMM_ADD!", 0, () -> NextLA.GEMM_ADD!(X, Y, C), nothing),
         ("symm!", 0, () -> NextLA.symm!(side, uplo, α, A, B, β, C), C),
-        ("  no overlap", 0, () -> NextLA.SYMM_KERNEL!(side, uplo, α, A, B, β, C; overlap = false), C),
         ("CPU BLAS symm!", 0, () -> BLAS.symm!(side, uplo, α, hA, hB, β, hC), hC),
     ]
 
