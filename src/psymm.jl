@@ -34,7 +34,8 @@ function _symm_scale!(beta, C::AbstractMatrix)
 end
 
 # A[r, c] of the full symmetric matrix, read from the stored triangle only.
-# The indices are selected, not the load, so work-items do not branch apart.
+# The indices are selected, not the load, so work-items do not branch apart. 
+# Full simple beta multiply via matrix scalar product.
 @inline function _sym_at(A, r, c, lower::Bool)
     stored = lower ? r >= c : r <= c
     return @inbounds A[ifelse(stored, r, c), ifelse(stored, c, r)]
