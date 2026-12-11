@@ -79,25 +79,24 @@ end
     return nothing
 end
 
-# Tiled matmul with A's missing triangle mirrored during the tile load.
-#   left:  C (N×M) = alpha * A (N×N) * B + beta * C,  K = N
-#   right: C (N×M) = alpha * B * A (M×M) + beta * C,  K = M
-#
-# A workgroup computes an S×S block of C, S = R*SYMM_WG, and each work-item an
-# R×R share of it in registers: the elements (i, j) + SYMM_WG*(0:R-1). Reading
-# local memory is the bottleneck, and R values from each tile feed R² muladds, so
-# the reads per muladd fall as 2/R. The stride of SYMM_WG makes neighbouring
-# work-items read neighbouring addresses.
-#
-# tile1 is S×SYMM_WG, rows of the left operand. tile2 holds the right operand
-# transposed, so both are read down columns.
-#
-# Indices are recomputed after each @synchronize because plain locals do not
-# survive one on the CPU backend.
+"""Tiled matmul with A's missing triangle mirrored during the tile load.
+  left:  C (N×M) = alpha * A (N×N) * B + beta * C,  K = N
+  right: C (N×M) = alpha * B * A (M×M) + beta * C,  K = M
+A workgroup computes an S×S block of C, S = R*SYMM_WG, and each work-item an
+R×R share of it in registers: the elements (i, j) + SYMM_WG*(0:R-1). Reading
+local memory is the bottleneck, and R values from each tile feed R² muladds, so
+the reads per muladd fall as 2/R. The stride of SYMM_WG makes neighbouring
+work-items read neighbouring addresses.
+
+tile1 is S×SYMM_WG, rows of the left operand. tile2 holds the right operand
+transposed, so both are read down columns.
+
+Indices are recomputed after each @synchronize because plain locals do not
+survive one on the CPU backend."""
 @kernel function symm_kernel!(
     C, @Const(A), @Const(B), N::Int, K::Int, M::Int, ::Type{TAcc}, alpha, beta,
-    ::Val{left}, ::Val{lower}, ::Val{R}
-) where {TAcc, left, lower, R}
+    ::Val{left}, ::Val{lower}, Val{R}
+) where {TAcc, left, lower, R}::
 
     gi, gj = @index(Group, NTuple)
     i,  j  = @index(Local, NTuple)
@@ -146,7 +145,7 @@ const SYMM_MIN_GROUPS = 256
 # The largest R that keeps the device busy. R = 8 needs 64 accumulators per
 # work-item, too many registers for elements over 4 bytes; nor does it suit a CPU.
 function _symm_regs(backend, ::Type{T}, m::Int, n::Int) where {T}
-    rmax = sizeof(T) <= 4 && !(backend isa KernelAbstractions.CPU) ? 8 : 4
+    rmax = sizeof(T) <= 4 && !(backend isa KernelAbstractions.CPU) ? 8 : 4 # check [that backend is a] GPU
     for R in (8, 4)
         S = R * SYMM_WG
         R <= rmax && cld(m, S) * cld(n, S) >= SYMM_MIN_GROUPS && return R
