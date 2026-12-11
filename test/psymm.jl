@@ -73,7 +73,7 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
         # NextLA's own tiled kernel: the fused symmetric tile load, alone and as
         # the leaves under GEMM_ADD! off the diagonal. Sizes straddle TILE_DIM
         # (32) so partial tiles and the mirror across a tile edge are both hit.
-        @testset "[$name] SYMM_KERNEL! / psymm!(kernel=true) $T side=$side uplo=$uplo" for T in types,
+        @testset "[$name] SYMM_KERNEL! / psymm! across tiles $T side=$side uplo=$uplo" for T in types,
                                                                                           side in ('L', 'R'),
                                                                                           uplo in ('L', 'U')
             S, B, C = _symm_case(T, side, 45, 37)
@@ -87,7 +87,7 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
 
             Cd = _to_backend(AT, copy(C))
-            NextLA.psymm!(side, uplo, alpha, Ad, Bd, beta, Cd, 8; kernel = true); sync(Cd)
+            NextLA.psymm!(side, uplo, alpha, Ad, Bd, beta, Cd, 8); sync(Cd)
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
         end
 
@@ -126,6 +126,17 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             Cd = _to_backend(AT, copy(C))
             NextLA.psymm!('L', 'L', 0f0, Ad, Bd, 0f0, Cd); sync(Cd)
             @test all(iszero, Array(Cd))
+
+            # beta == 0 through the recursion, on both sides: each half of C has a
+            # first write that must clear its NaN.
+            for side in ('L', 'R')
+                S, B, _ = _symm_case(Float32, side, 45, 37)
+                Cd = _to_backend(AT, fill(NaN32, 45, 37))
+                NextLA.psymm!(side, 'L', 1f0, _to_backend(AT, _symm_poisoned('L', S)),
+                              _to_backend(AT, B), 0f0, Cd, 8); sync(Cd)
+                @test isapprox(Array(Cd), side == 'L' ? S * B : B * S;
+                               rtol = _symm_tol(Float32))
+            end
         end
 
         @testset "[$name] strided views" begin
@@ -142,8 +153,7 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(Float32))
         end
 
-        # Not a BLAS type, so this is the symmetric-pack + GEMM path on every backend.
-        @testset "[$name] generic path (Float16)" begin
+        @testset "[$name] symm! Float16" begin
             S, B, C = _symm_case(Float16, 'L', 7, 5)
             expected = _symm_expected('L', 1f0, Float32.(S), Float32.(B), 1f0, Float32.(C))
             Ad = _to_backend(AT, _symm_poisoned('U', S))
@@ -165,23 +175,22 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
                                                         0f0, _to_backend(AT, rand(Float32, 4, 4)))
             @test_throws ArgumentError NextLA.psymm!('L', 'L', 1f0, A, B, 0f0, C, 0)
         end
+    end
 
-        if name == "CUDA"
-            @testset "[$name] dispatches to cuBLAS" begin
-                A = _to_backend(AT, rand(Float32, 4, 4))
-                B = _to_backend(AT, rand(Float32, 4, 3))
-                C = _to_backend(AT, rand(Float32, 4, 3))
-                @test endswith(_method_file(NextLA.symm!, 'L', 'L', 1f0, A, B, 0f0, C),
-                               "ext/cuda/symm.jl")
-            end
+    @testset "CPU reversed views" begin
+        # Negative column strides, which BLAS cannot take.
+        S, B, C = _symm_case(Float64, 'L', 9, 6)
+        A = _symm_poisoned('L', S)
+        for f! in (NextLA.symm!, (args...) -> NextLA.psymm!(args..., 4))
+            D = copy(C)
+            f!('L', 'L', 1.5, A, view(B, :, 6:-1:1), -0.5, view(D, :, 6:-1:1))
+            @test D ≈ 1.5 * S * B - 0.5 * C
         end
     end
 
-    @testset "CPU BigFloat (generic path)" begin
-        S, B, C = _symm_case(Float64, 'R', 6, 9)
-        Sb, Bb, Cb = big.(S), big.(B), big.(C)
-        expected = _symm_expected('R', big(2), Sb, Bb, big(1), Cb)
-        NextLA.psymm!('R', 'L', big(2), _symm_poisoned('L', Sb), Bb, big(1), Cb, 3)
-        @test Cb ≈ expected
+    @testset "rejects non-isbits element types" begin
+        A = big.(rand(4, 4)); B = big.(rand(4, 3)); C = big.(rand(4, 3))
+        @test_throws ArgumentError NextLA.symm!('L', 'L', 1, A, B, 0, C)
+        @test_throws ArgumentError NextLA.psymm!('L', 'L', 1, A, B, 0, C, 2)
     end
 end
