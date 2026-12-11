@@ -24,10 +24,11 @@ export symm!, SYMM_KERNEL!
 end
 
 # C := beta*C. beta == 0 overwrites, clearing any NaN in C.
+# Full simple beta multiply via matrix scalar product.
 function _symm_scale!(beta, C::AbstractMatrix)
     if iszero(beta)
-        fill!(C, zero(eltype(C)))
-    elseif !isone(beta)
+        fill!(C, zero(eltype(C))) # faster than mult
+    elseif !isone(beta) # not necessary to scale by 1
         C .*= beta
     end
     return C
@@ -35,7 +36,6 @@ end
 
 # A[r, c] of the full symmetric matrix, read from the stored triangle only.
 # The indices are selected, not the load, so work-items do not branch apart. 
-# Full simple beta multiply via matrix scalar product.
 @inline function _sym_at(A, r, c, lower::Bool)
     stored = lower ? r >= c : r <= c
     return @inbounds A[ifelse(stored, r, c), ifelse(stored, c, r)]
