@@ -52,8 +52,8 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             @test Array(Bd) == B                # B is read-only
         end
 
-        # Sizes straddle TILE_DIM (32), so partial tiles and the mirror across a tile
-        # edge are both hit.
+        # Sizes straddle a 32×32 block, so partial blocks and the mirror across a
+        # block edge are both hit.
         @testset "[$name] SYMM_KERNEL! across tiles $T side=$side uplo=$uplo" for T in types,
                                                                                           side in ('L', 'R'),
                                                                                           uplo in ('L', 'U')
@@ -66,6 +66,31 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             Cd = _to_backend(AT, copy(C))
             NextLA.SYMM_KERNEL!(side, uplo, alpha, Ad, Bd, beta, Cd); sync(Cd)
             @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
+        end
+
+        # Every register block size. Small matrices only ever pick regs = 2, so force
+        # it, on a C with whole and partial blocks of each (32, 64 and 128).
+        @testset "[$name] SYMM_KERNEL! regs=$regs $T side=$side uplo=$uplo" for regs in (2, 4, 8),
+                                                                               T in types,
+                                                                               side in ('L', 'R'),
+                                                                               uplo in ('L', 'U')
+            regs == 8 && sizeof(T) > 8 && continue     # rejected, see below
+            S, B, C = _symm_case(T, side, 150, 131)
+            alpha, beta = T(1.25), T(-0.5)
+            expected = _symm_expected(side, alpha, S, B, beta, C)
+            Cd = _to_backend(AT, copy(C))
+            NextLA.SYMM_KERNEL!(side, uplo, alpha, _to_backend(AT, _symm_poisoned(uplo, S)),
+                                _to_backend(AT, B), beta, Cd; regs); sync(Cd)
+            @test isapprox(Array(Cd), expected; rtol = _symm_tol(T))
+        end
+
+        @testset "[$name] SYMM_KERNEL! rejects bad regs" begin
+            A, B, C = (_to_backend(AT, rand(Float32, 4, 4)) for _ in 1:3)
+            @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1f0, A, B, 0f0, C; regs = 3)
+            if f64
+                A, B, C = (_to_backend(AT, rand(ComplexF64, 4, 4)) for _ in 1:3)
+                @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1, A, B, 0, C; regs = 8)
+            end
         end
 
         # Reference BLAS on the host (SYMM is BLAS; LAPACK has no routine for it). It
