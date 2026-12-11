@@ -1,48 +1,11 @@
 export symm!, psymm!, SYMM_KERNEL!
 
-# Symmetric matrix-matrix multiply (SYMM):
-#
-#   C := alpha*A*B + beta*C   (side = 'L', A is m×m)
-#   C := alpha*B*A + beta*C   (side = 'R', A is n×n)
-#
-# where A is symmetric and only its `uplo` triangle is read. This is the BLAS
-# xSYMM contract. The opposite triangle of A is never used, so it may hold
-# anything, NaN included.
-#
-# Everything here runs on KernelAbstractions kernels; no BLAS or vendor library
-# is called on any backend. cuBLAS and friends are speed baselines only.
-#
-#  - symm! is one launch of symm_kernel!: the tiled matmul of src/gemm/matmul.jl
-#    with the missing triangle mirrored during the tile load. This is BLIS's
-#    "symm is gemm with a symmetric pack", with the pack fused into the load, so
-#    no copy of A is made.
-#  - psymm! splits A 2×2 recursively with _rec_split, the cut rule every other
-#    recursive routine here uses. With A = [A11 A12; A21 A22] and the stored
-#    off-diagonal block being A21 ('L') or A12 ('U'):
-#
-#       side 'L':  C1 = α(A11 B1 + A12 B2) + β C1
-#                  C2 = α(A21 B1 + A22 B2) + β C2
-#       side 'R':  C1 = α(B1 A11 + B2 A21) + β C1
-#                  C2 = α(B1 A12 + B2 A22) + β C2
-#
-#    The off-diagonal products run on the plain matmul kernel (GEMM_ADD!). Their
-#    mirrored block is a lazy `transpose` view, which that kernel reads directly.
-#    Only the two diagonal blocks recurse, down to symm!. β is applied exactly
-#    once to each block of C (on its first write); later contributions accumulate
-#    with β = 1. C1 and C2 are disjoint, so on the CPU the halves run as separate
-#    tasks, as in recsyrk!.
-#
-# Not done yet:
-#  - HEMM is this file with transpose → adjoint and a real diagonal.
-#  - Symmetry does not reduce SYMM's flops; it can halve its reads of A. Each
-#    stored A[i,k] (i != k) feeds two outputs, C[i,:] += A[i,k]*B[k,:] and
-#    C[k,:] += A[i,k]*B[i,:]: two independent FMA chains per load. That is the
-#    inner loop of reference dsymm.f. A tiled kernel that does this writes to
-#    C tiles it does not own, so it needs atomics or a schedule that pairs
-#    workgroups; the kernel here reads each stored tile twice instead.
+# Symmetric matrix-matrix multiply, reading only the `uplo` triangle of A.
+# KernelAbstractions only: no BLAS or vendor library is called.
+#   symm!   one launch of the tiled kernel
+#   psymm!  recursive 2×2 split: GEMM_ADD! off the diagonal, symm! on it
 
-# Validates and returns (m, n, k): C and B are m×n, A is k×k with
-# k = m ('L') or k = n ('R').
+# Validates and returns (m, n, k): C and B are m×n, A is k×k.
 @inline function _symm_dims(side::Char, uplo::Char, A::AbstractMatrix,
                             B::AbstractMatrix, C::AbstractMatrix)
     (side == 'L' || side == 'R') || throw(ArgumentError("Unsupported side flag `$side`"))
@@ -54,15 +17,13 @@ export symm!, psymm!, SYMM_KERNEL!
     k = side == 'L' ? m : n
     size(A, 1) == k ||
         throw(DimensionMismatch("symm!: A is $(size(A)) but side='$side' needs $k×$k for C of size $(size(C))"))
-    # The kernels keep their tiles in workgroup-local memory.
+    # Required by @localmem.
     isbitstype(eltype(C)) ||
         throw(ArgumentError("symm!: element type $(eltype(C)) is not isbits"))
     return m, n, k
 end
 
-# C := beta*C, the whole operation when alpha == 0. As in BLAS, A and B are not
-# read, and beta == 0 overwrites C, clearing NaN/Inf it held, rather than
-# scaling it.
+# C := beta*C. beta == 0 overwrites, clearing any NaN in C.
 function _symm_scale!(beta, C::AbstractMatrix)
     if iszero(beta)
         fill!(C, zero(eltype(C)))
@@ -76,17 +37,12 @@ end
 @inline _sym_at(A, r, c, lower::Bool) =
     (lower ? r >= c : r <= c) ? (@inbounds A[r, c]) : (@inbounds A[c, r])
 
-# The tiled GEMM of src/gemm/matmul.jl with the symmetric pack fused into its
-# tile load: a tile element outside the stored triangle is read from its mirror.
-# There is no workspace and no separate pack launch.
-#
-#   left:  C (N×M) = alpha * Asym (N×N) * B (N×M) + beta * C,  R = N
-#   right: C (N×M) = alpha * B (N×M) * Asym (M×M) + beta * C,  R = M
-#
-# It follows the same rules as matmul! and syrk_kernel!. N, R and M come in as
-# arguments. I and J are recomputed in every block that @synchronize delimits,
-# and no @synchronize sits under a condition. Tiles and the running sum are
-# kept in TAcc, which is Float32 for an all-Float16 call.
+# The tiled matmul of src/gemm/matmul.jl, with A's missing triangle mirrored
+# during the tile load.
+#   left:  C (N×M) = alpha * A (N×N) * B + beta * C,  R = N
+#   right: C (N×M) = alpha * B * A (M×M) + beta * C,  R = M
+# I and J are recomputed after each @synchronize because plain locals do not
+# survive one on the CPU backend.
 @kernel function symm_kernel!(
     C, @Const(A), @Const(B), N::Int, R::Int, M::Int, ::Type{TAcc}, alpha, beta,
     left::Bool, lower::Bool, ::Val{BANK} = Val(1)
@@ -141,7 +97,7 @@ end
     J = (gj - 1) * TS + j
     if I <= N && J <= M
         acc = alpha * outval[1]
-        # beta == 0 must not read C: it may hold NaN, as BLAS allows.
+        # beta == 0 must not read C.
         @inbounds C[I, J] = iszero(beta) ? acc : acc + beta * C[I, J]
     end
 end
@@ -149,13 +105,8 @@ end
 """
     SYMM_KERNEL!(side, uplo, alpha, A, B, beta, C) -> C
 
-The kernel launch behind [`symm!`](@ref): a tiled KernelAbstractions matmul. Only
-the `uplo` triangle of `A` is read; the mirror is taken during the tile load, so
-no symmetric copy of `A` is made.
-
-Runs on any KernelAbstractions backend, for element types that fit in
-workgroup-local memory (isbits; not `BigFloat`). An all-`Float16` call
-accumulates in `Float32`. Like `GEMM_ADD!` it does not synchronize.
+The kernel launch behind [`symm!`](@ref). Element types must be isbits. An
+all-`Float16` call accumulates in `Float32`. Does not synchronize.
 """
 function SYMM_KERNEL!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
                       B::AbstractMatrix, beta, C::AbstractMatrix)
@@ -170,9 +121,7 @@ function SYMM_KERNEL!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
     return C
 end
 
-# Off-diagonal GEMM on NextLA's tiled kernel. GEMM_ADD! only accumulates
-# (C += alpha*X*Y), so a first write with beta != 1 scales C beforehand. That is
-# one extra pass over that block of C, against the 2·k·m·n flops of the product.
+# C := alpha*X*Y + beta*C. GEMM_ADD! only accumulates, so beta is applied first.
 function _gemm_kernel!(C, X, Y, alpha, beta)
     isone(beta) || _symm_scale!(beta, C)
     return GEMM_ADD!(X, Y, C, alpha)
@@ -180,15 +129,8 @@ end
 
 const PSYMM_PARALLEL_THRESHOLD = 2048
 
-"""
-    _psymm_impl!(side, uplo, alpha, A, B, beta, C, threshold, parallel)
-
-Recursive driver behind [`psymm!`](@ref). Splits `A`'s dimension 2×2, sends both
-off-diagonal products to `_gemm_kernel!`, and recurses on the diagonal blocks
-down to [`symm!`](@ref) at `size(A, 1) <= threshold`. With `parallel`, the two
-independent halves of `C` run as separate tasks while the split is at least
-`PSYMM_PARALLEL_THRESHOLD`.
-"""
+# Recursive driver behind psymm!. Beta is applied only on the first write to each
+# half of C; the halves are disjoint, so they can run as separate tasks.
 function _psymm_impl!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
                       B::AbstractMatrix, beta, C::AbstractMatrix,
                       threshold::Int, parallel::Bool)
@@ -202,7 +144,7 @@ function _psymm_impl!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
     r1, r2 = 1:k1, (k1 + 1):k
     A11 = view(A, r1, r1)
     A22 = view(A, r2, r2)
-    # The stored off-diagonal block, and the lazily mirrored one. Neither is copied.
+    # One is stored, the other is its lazy transpose. Neither is copied.
     A21 = uplo == 'L' ? view(A, r2, r1) : transpose(view(A, r1, r2))
     A12 = uplo == 'L' ? transpose(view(A, r2, r1)) : view(A, r1, r2)
 
@@ -249,27 +191,16 @@ const SYMM_BLOCK_SIZE = 256
 """
     symm!(side, uplo, alpha, A, B, beta, C) -> C
 
-Symmetric matrix-matrix multiply, in place:
+Symmetric matrix-matrix multiply, in place, for `m×n` `B` and `C`:
 
 - `side = 'L'`: `C := alpha * A * B + beta * C`, with `A` of size `m×m`
 - `side = 'R'`: `C := alpha * B * A + beta * C`, with `A` of size `n×n`
 
-where `B` and `C` are `m×n` and `A` is symmetric. `uplo` selects the triangle of
-`A` that is read:
-- `'U'`: upper triangle
-- `'L'`: lower triangle
+Only the `uplo` triangle of `A` (`'U'` or `'L'`) is read. `alpha == 0` reads
+neither `A` nor `B`; `beta == 0` overwrites `C` without reading it. `C` must not
+alias `A` or `B`. Complex `A` is symmetric, not Hermitian.
 
-The other triangle of `A` is never used, so it may hold anything. `A` and `B` are
-not written. As in BLAS, `alpha == 0` reads neither `A` nor `B`, and
-`beta == 0` overwrites `C` without reading it. `C` must not alias `A` or `B`.
-
-## Notes
-- Runs on [`SYMM_KERNEL!`](@ref), a tiled KernelAbstractions kernel, on every
-  backend. No BLAS or vendor library is called. Like that kernel, it does not
-  synchronize.
-- Element types must be isbits (not `BigFloat`). An all-`Float16` call
-  accumulates in `Float32`.
-- This is SYMM, not HEMM: complex `A` is symmetric (`Aᵀ = A`), not Hermitian.
+Element types must be isbits. Does not synchronize.
 """
 function symm!(side::Char, uplo::Char, alpha, A::AbstractMatrix,
                B::AbstractMatrix, beta, C::AbstractMatrix)
@@ -279,20 +210,12 @@ end
 """
     psymm!(side, uplo, alpha, A, B, beta, C, threshold=256; parallel=true) -> C
 
-Recursive, task-parallel SYMM with the same contract as [`symm!`](@ref).
+Recursive SYMM with the same contract as [`symm!`](@ref). Splits `A` 2×2, runs the
+off-diagonal products through `GEMM_ADD!`, and recurses on the diagonal blocks
+down to `symm!` at `threshold`.
 
-`A` is split 2×2 using the split rule shared by every recursive routine here
-(`_rec_split`):
-- The off-diagonal products run on NextLA's tiled matmul kernel (`GEMM_ADD!`),
-  and the mirrored block is read through a lazy `transpose`, never copied.
-- The two diagonal blocks recurse, down to [`symm!`](@ref) below `threshold`.
-
-All but `O(threshold · m · n)` of the flops run in the plain matmul kernel, which
-has no triangle test in its tile load. No BLAS or vendor library is called.
-
-With `parallel = true` and a CPU backend, the two halves of `C` (which are
-disjoint) run as separate tasks while the split point is at least
-`PSYMM_PARALLEL_THRESHOLD`.
+With `parallel = true` on the CPU, the two halves of `C` run as separate tasks
+while the split is at least `PSYMM_PARALLEL_THRESHOLD`.
 """
 function psymm!(side::Char, uplo::Char, alpha, A::AbstractMatrix, B::AbstractMatrix,
                 beta, C::AbstractMatrix, threshold::Int = SYMM_BLOCK_SIZE;
