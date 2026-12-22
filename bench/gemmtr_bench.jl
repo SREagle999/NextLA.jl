@@ -5,7 +5,11 @@
 #
 # Settings, as environment variables:
 #   BENCH_SIZES    n for the n×n C                (512,1024,2048,4096,8192)
-#   BENCH_TYPES    element types                  (Float32)
+#   BENCH_TYPES    element types                  (Float32)   e.g. Float16,Float32,Float64
+#                  Float16: cuBLAS has no SYRKX, and CUDA.jl's FP16 gemm! is broken;
+#                  the baseline is cuBLAS GEMM with Float32 accumulation (cublasGemmEx,
+#                  row "cuBLAS GEMM f32acc"), what NextLA does, and the reference is
+#                  GEMM in Float32 on the same values
 #   BENCH_TRANS    transa transb pairs            (NT,TN,NN)
 #                  NT and TN are what SYRKX computes (op(B) = Bᵀ of an n×k B, and
 #                  Aᵀ * B of k×n A and B); NN has no cuBLAS triangle routine
@@ -62,7 +66,25 @@ end
 
 has_cublas_syrkx(T, trans) = T in (Float32, Float64, ComplexF32, ComplexF64) && trans in ("NT", "TN")
 
-bytes_needed(::Type{T}, n, k) where {T} = sizeof(T) * (2n * k + 2n^2) + 8n^2
+# C = op(X) * op(Y) through cublasGemmEx, accumulating in Tc (as symm_bench.jl).
+# Tc = Float32 is what NextLA does for Float16; Tc = Float16 is Hgemm.
+function gemm_ex!(::Type{Tc}, ta, tb, X, Y, C) where {Tc}
+    m, n = size(C)
+    k = ta == 'N' ? size(X, 2) : size(X, 1)
+    ct = Tc == Float32 ? CUDA.CUBLAS.CUBLAS_COMPUTE_32F : CUDA.CUBLAS.CUBLAS_COMPUTE_16F
+    CUDA.CUBLAS.cublasGemmEx(CUDA.CUBLAS.handle(), ta, tb, m, n, k,
+        CuRef{Tc}(one(Tc)), X, eltype(X), stride(X, 2), Y, eltype(Y), stride(Y, 2),
+        CuRef{Tc}(zero(Tc)), C, eltype(C), stride(C, 2), ct, CUDA.CUBLAS.CUBLAS_GEMM_DEFAULT)
+    return C
+end
+
+# Rough peak GPU bytes of one case: A, B, C, the reference, and the larger of the
+# Float32 copies a Float16 reference needs and the error check's two n×n
+# temporaries (in at least Float32).
+function bytes_needed(::Type{T}, n, k) where {T}
+    w = max(sizeof(T), 4)
+    return sizeof(T) * (2n * k + n^2) + w * n^2 + max(T == Float16 ? 8n * k : 0, 2w * n^2)
+end
 
 function run_case(io, ::Type{T}, trans, n, k) where {T}
     ta, tb = trans[1], trans[2]
@@ -77,13 +99,23 @@ function run_case(io, ::Type{T}, trans, n, k) where {T}
     C = CUDA.zeros(T, n, n)
     uplo, α, β = 'L', one(T), zero(T)
 
-    # Reference: cuBLAS GEMM of the full C.
-    ref = CUDA.zeros(T, n, n)
-    CUDA.CUBLAS.gemm!(ta, tb, α, A, B, β, ref)
+    # Reference: cuBLAS GEMM of the full C; for Float16, in Float32 on the same values.
+    if T == Float16
+        A32, B32 = Float32.(A), Float32.(B)
+        ref = CUDA.zeros(Float32, n, n)
+        CUDA.CUBLAS.gemm!(ta, tb, 1f0, A32, B32, 0f0, ref)
+        foreach(CUDA.unsafe_free!, (A32, B32))
+    else
+        ref = CUDA.zeros(T, n, n)
+        CUDA.CUBLAS.gemm!(ta, tb, α, A, B, β, ref)
+    end
 
     # The first case is the baseline of the "vs" column.
-    cases = Any[("cuBLAS GEMM", () -> CUDA.CUBLAS.gemm!(ta, tb, α, A, B, β, C)),
-                ("NextLA gemmtr!", () -> NextLA.gemmtr!(uplo, ta, tb, α, A, B, β, C))]
+    nextla = ("NextLA gemmtr!", () -> NextLA.gemmtr!(uplo, ta, tb, α, A, B, β, C))
+    cases = T == Float16 ?
+        Any[("cuBLAS GEMM f32acc", () -> gemm_ex!(Float32, ta, tb, A, B, C)), nextla,
+            ("cuBLAS GEMM", () -> gemm_ex!(Float16, ta, tb, A, B, C))] :
+        Any[("cuBLAS GEMM", () -> CUDA.CUBLAS.gemm!(ta, tb, α, A, B, β, C)), nextla]
     has_cublas_syrkx(T, trans) &&
         push!(cases, ("cuBLAS SYRKX", () -> CUDA.CUBLAS.syrkx!(uplo, ta, α, A, B, β, C)))
     NAIVE && push!(cases, ("NextLA GEMMTR_NAIVE!", () -> NextLA.GEMMTR_NAIVE!(uplo, ta, tb, α, A, B, β, C)))
@@ -98,7 +130,7 @@ function run_case(io, ::Type{T}, trans, n, k) where {T}
     base = 0.0
     tol = sqrt(eps(real(T)))
     for (name, f) in cases
-        flops = name == "cuBLAS GEMM" ? 2.0 * n^2 * k : 1.0 * n * (n + 1) * k
+        flops = startswith(name, "cuBLAS GEMM") ? 2.0 * n^2 * k : 1.0 * n * (n + 1) * k
         fill!(C, T(NaN))     # beta = 0: whatever is in C must not show
         ts = sample(f)
         tmin, tmed = ts[1], ts[cld(end, 2)]
@@ -119,7 +151,7 @@ function main()
     CUDA.functional() || error("no working CUDA GPU here; run this on a GPU node")
     println("GPU: ", CUDA.name(CUDA.device()), "   Julia ", VERSION,
             "   CUDA.jl ", pkgversion(CUDA))
-    println("vs baseline = time relative to cuBLAS GEMM of the full C, lower is better")
+    println("vs baseline = time relative to cuBLAS GEMM of the full C (Float16: with Float32 accumulation), lower is better")
     mkpath(dirname(abspath(CSV)))
     open(CSV, "w") do io
         println(io, "type,trans,n,k,routine,min_s,median_s,samples,gflops,baseline,vs_baseline,rel_err")

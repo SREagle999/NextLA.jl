@@ -24,4 +24,6 @@ GPU="NVIDIA $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
 for T in Float16 Float64; do
     PLOT_TYPE=$T command julia --startup-file=no bench/symm_plot.jl "$BENCH_CSV" \
         bench/results/symm_figure_${T}_${SLURM_JOB_ID}.svg "$GPU"
+    PLOT_TYPE=$T PLOT_BASELINE="cuBLAS GEMM" command julia --startup-file=no bench/symm_plot.jl "$BENCH_CSV" \
+        bench/results/symm_figure_vs_gemm_${T}_${SLURM_JOB_ID}.svg "$GPU"
 done

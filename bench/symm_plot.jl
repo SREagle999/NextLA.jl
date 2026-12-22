@@ -1,13 +1,15 @@
-# Figure from a symm_bench.jl or gemm_bench.jl CSV: runtime ratio baseline / NextLA
-# (×100%), one panel per (side, shape of B). Higher is better for Julia. Writes an
-# SVG; no packages. The CSV's NextLA routine says which benchmark it came from.
+# Figure from a symm_bench.jl, gemm_bench.jl or gemmtr_bench.jl CSV: runtime ratio
+# baseline / NextLA (×100%), one panel per (side, shape of B), or for GEMMTR per
+# (trans, shape of op(A)). Higher is better for Julia. Writes an SVG; no packages.
+# The CSV's NextLA routine says which benchmark it came from.
 #
 #   julia bench/symm_plot.jl bench/results/symm_<time>.csv [out.svg] [gpu label]
 #
 #   PLOT_TYPE      element type to plot: Float16, Float32 or Float64   (Float32)
 #   PLOT_VALUES    1: print each bar's value on it   (off: hover for it)
-#   PLOT_BASELINE  routine to divide by   (cuBLAS SYMM if the CSV has it for PLOT_TYPE,
-#                  else cuBLAS GEMM f32acc, as for Float16, else cuBLAS GEMM)
+#   PLOT_BASELINE  routine to divide by   (cuBLAS SYMM or SYRKX if the CSV has it for
+#                  PLOT_TYPE, else cuBLAS GEMM f32acc, as for Float16, else cuBLAS GEMM).
+#                  GEMMTR rows the baseline has no times for (SYRKX: NN) are left out.
 #
 # Shapes: rectangle is the k = 256 run, square the k = n run (BENCH_BCOLS=256,n).
 
@@ -26,12 +28,17 @@ rows = [split(l, ',') for l in lines[2:end] if !isempty(l)]
 routines = Set(r[col("routine")] for r in rows if r[col("type")] == TYPE)
 const BASE = get(ENV, "PLOT_BASELINE") do
     "cuBLAS SYMM" in routines ? "cuBLAS SYMM" :
+    "cuBLAS SYRKX" in routines ? "cuBLAS SYRKX" :
     "cuBLAS GEMM f32acc" in routines ? "cuBLAS GEMM f32acc" : "cuBLAS GEMM"
 end
 BASE in routines || error("no $BASE rows for $TYPE in $CSVFILE")
-const NEXTLA = "NextLA GEMM_ADD!" in routines ? "NextLA GEMM_ADD!" : "NextLA SYMM_KERNEL!"
-const OP     = NEXTLA == "NextLA GEMM_ADD!" ? "GEMM" : "SYMM"
-BASELABEL = Dict("cuBLAS SYMM" => "cuBLAS", "cuBLAS GEMM f32acc" => "cuBLAS GEMM (FP32 accum.)",
+const NEXTLA = "NextLA GEMM_ADD!" in routines ? "NextLA GEMM_ADD!" :
+               "NextLA gemmtr!" in routines ? "NextLA gemmtr!" : "NextLA SYMM_KERNEL!"
+const OP     = NEXTLA == "NextLA GEMM_ADD!" ? "GEMM" : NEXTLA == "NextLA gemmtr!" ? "GEMMTR" : "SYMM"
+# Rows of the figure: SYMM's side, or GEMMTR's transa transb pair.
+const ROWCOL = "trans" in hdr ? "trans" : "side"
+BASELABEL = Dict("cuBLAS SYMM" => "cuBLAS", "cuBLAS SYRKX" => "cuBLAS SYRKX",
+                 "cuBLAS GEMM f32acc" => "cuBLAS GEMM (FP32 accum.)",
                  "cuBLAS GEMM" => "cuBLAS GEMM")
 TYPELABEL = Dict("Float16" => "FP16", "Float32" => "FP32", "Float64" => "FP64")
 
@@ -44,7 +51,7 @@ for r in rows
     shapes = filter(s -> s !== nothing, [k == n ? :square : nothing, k == RECT_K ? :rect : nothing])
     t = parse(Float64, r[col("min_s")])
     for shape in shapes
-        v = get!(data, (r[col("side")], shape, n), [NaN, NaN, NaN])
+        v = get!(data, (r[col(ROWCOL)], shape, n), [NaN, NaN, NaN])
         if r[col("routine")] == BASE
             v[1] = t
         elseif r[col("routine")] == NEXTLA
@@ -56,7 +63,12 @@ end
 isempty(data) && error("no $TYPE rows with k = n or k = $RECT_K in $CSVFILE")
 
 sizes = sort!(unique(key[3] for key in keys(data)))
-sides = sort!(unique(key[1] for key in keys(data)))
+# Rows with times for both routines, GEMMTR's in the order NT, TN, NN.
+sides = filter(s -> any(key -> key[1] == s && all(isfinite, data[key][1:2]), keys(data)),
+               sort!(unique(key[1] for key in keys(data));
+                     by = s -> (something(findfirst(==(s), ["NT", "TN", "NN"]), 99), s)))
+# What each GEMMTR row computes.
+PRODUCT = Dict("NN" => "C = A·B", "NT" => "C = A·Bᵀ", "TN" => "C = Aᵀ·B", "TT" => "C = Aᵀ·Bᵀ")
 label(n) = n >= 16384 ? "$(n ÷ 1024)k" : string(n)
 tol = sqrt(eps(getfield(Base, Symbol(TYPE))))
 # only the shapes this CSV has
@@ -78,14 +90,21 @@ p("""<svg xmlns="http://www.w3.org/2000/svg" width="$W" height="$H" viewBox="0 0
 p("""<rect width="100%" height="100%" fill="white"/>""")
 txt(W / 2, 32, "Runtime Ratio: $(get(BASELABEL, BASE, BASE)) vs. Julia $OP Implementation ($(get(TYPELABEL, TYPE, TYPE)))";
     size=20, weight="bold")
-txt(W / 2, 56, "(Higher Values Indicate Better Julia Performance)"; size=15, style="italic")
+txt(W / 2, 56, "(Higher Values Indicate Better Julia Performance" *
+    (OP == "GEMMTR" && startswith(BASE, "cuBLAS GEMM") ? "; GEMM computes all of C, GEMMTR one triangle)" : ")");
+    size=15, style="italic")
 
 y0 = H_TOP
 for (ci, sh) in enumerate(shapes)
     # B ∈ ℝ^(n×k) (shape), as in the TRSM/TRMM figure
     sup, word = sh === :rect ? ("n×$RECT_K", "rectangle") : ("n×n", "square")
-    p("""<text x="$(W_ROWLBL + (ci - 0.5) * W_PANEL)" y="$(y0 + 30)" font-size="17" text-anchor="middle" fill="#444"><tspan font-style="italic" font-family="Times New Roman, serif">B</tspan> ∈ ℝ<tspan dy="-8" font-size="12" font-style="italic" font-family="Times New Roman, serif">$sup</tspan><tspan dy="8" font-size="12"> ($word)</tspan></text>""")
+    # GEMMTR: op(A) is n×k, op(B) k×n, C n×n.
+    name = OP == "GEMMTR" ? """op(<tspan font-style="italic" font-family="Times New Roman, serif">A</tspan>)""" :
+                            """<tspan font-style="italic" font-family="Times New Roman, serif">B</tspan>"""
+    p("""<text x="$(W_ROWLBL + (ci - 0.5) * W_PANEL)" y="$(y0 + 30)" font-size="17" text-anchor="middle" fill="#444">$name ∈ ℝ<tspan dy="-8" font-size="12" font-style="italic" font-family="Times New Roman, serif">$sup</tspan><tspan dy="8" font-size="12"> ($word)</tspan></text>""")
     sh === :rect && OP == "SYMM" && txt(W_ROWLBL + (ci - 0.5) * W_PANEL, y0 + 46, "side R: B is $RECT_K×n"; size=11, fill="#777")
+    OP == "GEMMTR" && txt(W_ROWLBL + (ci - 0.5) * W_PANEL, y0 + 46,
+                          "op(B) is $(sh === :rect ? RECT_K : "n")×n, C is n×n"; size=11, fill="#777")
     ci > 1 && line(W_ROWLBL + (ci - 1) * W_PANEL, y0, W_ROWLBL + (ci - 1) * W_PANEL, H - H_LEG; stroke="#bbb")
 end
 line(W_ROWLBL - 10, y0, W_ROWLBL - 10, H - H_LEG; stroke="#bbb")
@@ -95,6 +114,10 @@ for (ri, side) in enumerate(sides)
     line(20, top, W - 20, top; dash="4,4", stroke="#bbb")
     txt(W_ROWLBL / 2 - 5, top + H_PANEL / 2, OP; size=20)
     OP == "SYMM" && txt(W_ROWLBL / 2 - 5, top + H_PANEL / 2 + 22, "side = $side"; size=14, fill="#555")
+    if OP == "GEMMTR"
+        txt(W_ROWLBL / 2 - 5, top + H_PANEL / 2 + 22, "trans = $side"; size=14, fill="#555")
+        txt(W_ROWLBL / 2 - 5, top + H_PANEL / 2 + 40, get(PRODUCT, side, ""); size=12, fill="#777")
+    end
     for (ci, shape) in enumerate(shapes)
         left = W_ROWLBL + (ci - 1) * W_PANEL
         px0, px1 = left + 70, left + W_PANEL - 25          # plot area
