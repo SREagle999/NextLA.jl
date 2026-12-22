@@ -51,4 +51,5 @@ function matrix_generation(type, M, N; dist=:uniform, mode=:decay,
 end
 
 include("symm.jl")
+include("gemmtr.jl")
 include("ptrmm.jl")
