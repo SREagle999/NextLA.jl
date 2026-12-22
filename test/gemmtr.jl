@@ -46,7 +46,7 @@ const _GEMMTR_TRANS = [(ta, tb) for ta in ('N', 'T', 'C') for tb in ('N', 'T', '
         f64 = name == "CPU" || supports_float64(AT)
         types = f64 ? (Float32, Float64, ComplexF32, ComplexF64) : (Float32, ComplexF32)
 
-        # Sizes straddle 16×16 workgroups.
+        # Sizes straddle the tiles and blocks of the tiled kernel (16, 32, 64, 128).
         @testset "[$name] $fname $T uplo=$uplo trans=$ta$tb n=$n k=$k" for
                 (fname, f) in (("gemmtr!", NextLA.gemmtr!), ("GEMMTR_NAIVE!", NextLA.GEMMTR_NAIVE!)),
                 T in types, uplo in ('L', 'U'), (ta, tb) in _GEMMTR_TRANS,
@@ -54,6 +54,29 @@ const _GEMMTR_TRANS = [(ta, tb) for ta in ('N', 'T', 'C') for tb in ('N', 'T', '
             tri_ok, off_ok = _gemmtr_run(f, AT, sync, T, uplo, ta, tb, n, k)
             @test tri_ok
             @test off_ok
+        end
+
+        # Every register block and split-K, forced, on a C with whole and partial
+        # blocks of each (32, 64 and 128) and K cut unevenly (9 tiles in 2, 3, 4
+        # and 7 slices).
+        @testset "[$name] GEMMTR_KERNEL! regs=$regs split=$split $T uplo=$uplo trans=$ta$tb" for
+                regs in (2, 4, 8), split in (1, 3, 7), T in types, uplo in ('L', 'U'),
+                (ta, tb) in _GEMMTR_TRANS
+            regs == 8 && sizeof(T) > 8 && continue     # rejected, see below
+            f = (args...) -> NextLA.GEMMTR_KERNEL!(args...; regs, split)
+            tri_ok, off_ok = _gemmtr_run(f, AT, sync, T, uplo, ta, tb, 150, 131)
+            @test tri_ok
+            @test off_ok
+        end
+
+        @testset "[$name] GEMMTR_KERNEL! rejects bad regs and split" begin
+            A, B, C = (_to_backend(AT, rand(Float32, 4, 4)) for _ in 1:3)
+            @test_throws ArgumentError NextLA.GEMMTR_KERNEL!('L', 'N', 'N', 1f0, A, B, 0f0, C; regs = 3)
+            @test_throws ArgumentError NextLA.GEMMTR_KERNEL!('L', 'N', 'N', 1f0, A, B, 0f0, C; split = 0)
+            if f64
+                A, B, C = (_to_backend(AT, rand(ComplexF64, 4, 4)) for _ in 1:3)
+                @test_throws ArgumentError NextLA.GEMMTR_KERNEL!('L', 'N', 'N', 1, A, B, 0, C; regs = 8)
+            end
         end
 
         @testset "[$name] gemmtr! beta=0 and Float16" begin
@@ -141,6 +164,21 @@ const _GEMMTR_TRANS = [(ta, tb) for ta in ('N', 'T', 'C') for tb in ('N', 'T', '
             @test_throws DimensionMismatch NextLA.gemmtr!('L', 'N', 'N', 1f0, A, B, 0f0,
                                                           _to_backend(AT, rand(Float32, 4, 3)))
         end
+    end
+
+    @testset "block index of the triangle" begin
+        # The g-th block, g = 1, 2, ..., walks the lower triangle of blocks by
+        # rows, each block once; upper is its transpose.
+        nb = 120
+        lower = [NextLA._gemmtr_bij(g, Val(true)) for g in 1:(nb * (nb + 1) ÷ 2)]
+        @test lower == [(r, c) for r in 1:nb for c in 1:r]
+        @test [NextLA._gemmtr_bij(g, Val(false)) for g in 1:length(lower)] == reverse.(lower)
+    end
+
+    @testset "plan" begin
+        cpu = NextLA.KernelAbstractions.CPU()
+        @test NextLA._gemmtr_groups(2048, 8) == 136           # 16 blocks a side
+        @test last(NextLA._gemmtr_plan(cpu, Float32, 4096, 4096)) == 1
     end
 
     @testset "CPU reversed views" begin

@@ -29,6 +29,7 @@ export BENCH_SIZES=512,1024,2048
 export BENCH_TYPES=Float32
 export BENCH_TRANS=NT,TN,NN
 export BENCH_BCOLS=256,n
+export BENCH_NAIVE=${BENCH_NAIVE:-1}
 export BENCH_CSV="$OUT/data.csv"
 command julia --project=bench -e 'using Pkg; Pkg.instantiate()'
 command julia --project=bench bench/gemmtr_bench.jl

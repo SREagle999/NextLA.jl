@@ -12,6 +12,8 @@
 #   BENCH_BCOLS    the inner dimension k: a number, or n for square   (n)
 #   BENCH_SECONDS  sampling time per row          (1.0)
 #   BENCH_NAIVE    1: also time GEMMTR_NAIVE!, as row "NextLA GEMMTR_NAIVE!"   (0)
+#   BENCH_REGS     also time GEMMTR_KERNEL! with regs forced to each of these,
+#                  as rows "NextLA regs=R"   (none)   e.g. 2,4,8
 #   BENCH_CSV      output file                    (bench/results/gemmtr_<time>.csv)
 #
 # GFLOP/s count each routine's own work: n(n+1)k for the triangle (GEMMTR, SYRKX),
@@ -27,6 +29,7 @@ const TRANS   = _list("BENCH_TRANS", "NT,TN,NN")
 const BCOLS   = _list("BENCH_BCOLS", "n")
 const SECONDS = parse(Float64, get(ENV, "BENCH_SECONDS", "1.0"))
 const NAIVE   = get(ENV, "BENCH_NAIVE", "0") == "1"
+const REGS    = isempty(get(ENV, "BENCH_REGS", "")) ? Int[] : parse.(Int, _list("BENCH_REGS", ""))
 const CSV     = get(ENV, "BENCH_CSV") do
     joinpath(@__DIR__, "results", "gemmtr_$(format(now(), "yyyymmdd_HHMMSS")).csv")
 end
@@ -84,6 +87,9 @@ function run_case(io, ::Type{T}, trans, n, k) where {T}
     has_cublas_syrkx(T, trans) &&
         push!(cases, ("cuBLAS SYRKX", () -> CUDA.CUBLAS.syrkx!(uplo, ta, α, A, B, β, C)))
     NAIVE && push!(cases, ("NextLA GEMMTR_NAIVE!", () -> NextLA.GEMMTR_NAIVE!(uplo, ta, tb, α, A, B, β, C)))
+    for R in REGS
+        push!(cases, ("NextLA regs=$R", () -> NextLA.GEMMTR_KERNEL!(uplo, ta, tb, α, A, B, β, C; regs = R)))
+    end
     basename = cases[1][1]
 
     @printf("\n%s  trans=%s  n=%d  k=%d\n", T, trans, n, k)
