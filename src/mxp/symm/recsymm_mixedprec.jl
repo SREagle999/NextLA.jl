@@ -9,11 +9,11 @@ const RECSYMM_PARALLEL_THRESHOLD = 512
 Computes `C = alpha * A * B + beta * C` (`side = 'L'`) or `C = alpha * B * A + beta * C`
 (`side = 'R'`) in place and returns `C`, for `m × n` `B` and `C` and a `SymmMixedPrec` `A`.
 `uplo` must be `A.uplo`. It walks `A`'s block tree: each leaf is a dense `symm!`, and each
-off-diagonal block takes two products through `_gemm_dispatch!`, one as stored and one
-transposed. A block stored with a scale factor `s` holds `A / s`, so its products use
-`alpha * s`. A `C` narrower than `Float32` is summed in a `Float32` copy and rounded once, on
-store. With `parallel`, the two halves of `C` at the top level, which are independent, run on
-separate threads.
+off-diagonal block takes two products with the same tiled kernel, one as stored and one
+transposed; no vendor library is called. A block stored with a scale factor `s` holds
+`A / s`, so its products use `alpha * s`. A `C` narrower than `Float32` is summed in a
+`Float32` copy and rounded once, on store. With `parallel`, the two halves of `C` at the top
+level, which are independent, run on separate threads.
 """
 function symm!(side::Char, uplo::Char, alpha, A::SymmMixedPrec, B::AbstractMatrix, beta,
                C::AbstractMatrix; parallel::Bool=(size(A, 1) > RECSYMM_PARALLEL_THRESHOLD))
@@ -72,13 +72,17 @@ function _recsymm_mixed!(side::Char, alpha, A::SymmMixedPrec, B::AbstractMatrix,
     return C
 end
 
-# C += alpha * block * X (side 'L') or alpha * X * block (side 'R'). The vendor GEMM takes a
-# transposed operand only in its own type, so a transposed block that is about to be mixed
-# with another type is copied, at its storage type.
+# C += alpha * block * X (side 'L') or alpha * X * block (side 'R'), with the tiled kernel of
+# symm! and no vendor BLAS. It reads a transposed block, a view and a type other than C's in
+# place, so nothing is copied.
 function _offdiag_gemm!(side::Char, alpha, block::AbstractMatrix, X::AbstractMatrix,
                         C::AbstractMatrix)
-    if eltype(block) != eltype(C) && block isa Transpose
-        block = copy(block)
+    stored, trans = _untranspose(block)
+    m, n = size(C)
+    if side == 'L'
+        return _tiled!(FullC(), Val(trans), Val('N'), alpha, stored, X, true, C, m, n, size(X, 1);
+                       regs=nothing, split=nothing)
     end
-    return _side_gemm!(side, alpha, block, X, one(eltype(C)), C)
+    return _tiled!(FullC(), Val('N'), Val(trans), alpha, X, stored, true, C, m, n, size(X, 2);
+                   regs=nothing, split=nothing)
 end

@@ -58,7 +58,7 @@ function TiledTriMixedPrec(
     diag_scales = Vector{T_Scale}(undef, t)
     for k in 1:t
         block = view(A, tile(k), tile(k))
-        diag[k], diag_scales[k] = _store(uplo == 'L' ? tril(block) : triu(block), T_Diag, T_Scale)
+        diag[k], diag_scales[k] = _store(_dense_triangle(block, uplo), T_Diag, T_Scale)
     end
     off = Matrix{Union{Nothing, M_OffDiag}}(nothing, t, t)
     off_scales = ones(T_Scale, t, t)

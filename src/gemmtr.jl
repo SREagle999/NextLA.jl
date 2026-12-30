@@ -31,15 +31,17 @@ end
 # One work-item per element of C, the full n×n grid launched; work-items outside
 # the triangle return at once. Each reads a row of op(A) and a column of op(B)
 # straight from global memory.
-@kernel function gemmtr_naive_kernel!(C, @Const(A), @Const(B), K::Int, ::Type{TAcc},
-                                      alpha, beta, region, ta::Val, tb::Val) where {TAcc}
+@kernel function gemmtr_naive_kernel!(C, @Const(A), @Const(B), k::Int, ::Type{TAcc}, alpha, beta,
+                                      region, formA::Val, formB::Val) where {TAcc}
     I, J = @index(Global, NTuple)
     if _in(region, I, J)
-        s = zero(TAcc)
-        for l in 1:K
-            s = muladd(TAcc(_opload(A, I, l, ta)), TAcc(_opload(B, l, J, tb)), s)
+        acc = zero(TAcc)
+        for l in 1:k
+            a = TAcc(_opload(A, I, l, formA))
+            b = TAcc(_opload(B, l, J, formB))
+            acc = muladd(a, b, acc)
         end
-        v = alpha * s
+        v = alpha * acc
         # beta == 0 must not read C.
         @inbounds C[I, J] = iszero(beta) ? v : muladd(beta, TAcc(C[I, J]), v)
     end
@@ -49,19 +51,19 @@ end
     GEMMTR_NAIVE!(uplo, transa, transb, alpha, A, B, beta, C) -> C
 
 The naive parallel GEMMTR: one work-item per element of `C`, no tiling. Kept as
-the baseline that [`GEMMTR_KERNEL!`](@ref), behind [`gemmtr!`](@ref), is
-measured against. An
-all-`Float16` call accumulates in `Float32`. Does not synchronize.
+the baseline that [`GEMMTR_KERNEL!`](@ref) is measured against. An all-`Float16` or
+all-`BFloat16` call accumulates in `Float32`. Does not synchronize.
 """
 function GEMMTR_NAIVE!(uplo::Char, transa::Char, transb::Char, alpha, A::AbstractMatrix,
                        B::AbstractMatrix, beta, C::AbstractMatrix)
     n, k = _gemmtr_dims(uplo, transa, transb, A, B, C)
     n == 0 && return C
-    (iszero(alpha) || k == 0) && return _scale!(TriangleC{uplo == 'L'}(), beta, C)
+    region = TriangleC{uplo == 'L'}()
+    (iszero(alpha) || k == 0) && return _scale!(region, beta, C)
     TAcc = _needs_wide_accum(A, B, C) ? Float32 : eltype(C)
     backend = KernelAbstractions.get_backend(C)
     gemmtr_naive_kernel!(backend, (16, 16))(C, A, B, k, TAcc, TAcc(alpha), TAcc(beta),
-        TriangleC{uplo == 'L'}(), Val(transa), Val(transb); ndrange = (n, n))
+        region, Val(transa), Val(transb); ndrange = (n, n))
     return C
 end
 
@@ -69,7 +71,7 @@ end
     GEMMTR_KERNEL!(uplo, transa, transb, alpha, A, B, beta, C; regs=nothing, split=nothing) -> C
 
 The tiled kernel behind [`gemmtr!`](@ref). Element types must be isbits. An
-all-`Float16` call accumulates in `Float32`. Does not synchronize.
+all-`Float16` or all-`BFloat16` call accumulates in `Float32`. Does not synchronize.
 
 `regs` (2, 4 or 8) is the side of the block of `C` each work-item keeps in
 registers; 8 needs elements of at most 8 bytes. `split` is the number of slices

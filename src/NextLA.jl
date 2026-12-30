@@ -12,6 +12,8 @@ using KernelAbstractions
 # @unroll: chol_kernel_register! unrolls over its register strip. TLRmodule
 # imports it separately, being its own module.
 using KernelAbstractions.Extras: @unroll
+# The register blocks of the tiled kernel (tiled.jl).
+using StaticArrays: SMatrix, SVector
 
 # Core.BFloat16 exists from Julia 1.11; before that, no type (Union{}).
 const _BFloat16 = isdefined(Core, :BFloat16) ? Core.BFloat16 : Union{}
@@ -98,7 +100,7 @@ include("tiled.jl")
 include("symm.jl")
 include("gemmtr.jl")
 include("ptrmm.jl")
-# After symm.jl: MixedPrecision adds a method to symm!.
+# After symm.jl and gemmtr.jl: MixedPrecision adds methods to symm! and gemmtr!.
 include("mxp/mxp.jl")
 include("pgemm.jl")
 

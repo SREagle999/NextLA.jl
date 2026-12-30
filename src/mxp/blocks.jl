@@ -63,12 +63,20 @@ end
 
 @inline _stored(i::Int, j::Int, uplo::Char) = uplo == 'L' ? i >= j : i <= j
 
+# The uplo triangle of A as a dense array, zeros in the other. Copied first because on
+# Julia 1.12 tril and triu of a view of a GPU array call LAPACK on its device pointer.
+function _dense_triangle(A::AbstractMatrix, uplo::Char)
+    T = similar(A, eltype(A), size(A))
+    T .= A
+    return uplo == 'L' ? tril!(T) : triu!(T)
+end
+
 function _triangular_tree(::Type{C}, A::AbstractMatrix, uplo::Char, precisions::AbstractVector{DataType}, ::Type{S}) where {C, S<:AbstractFloat}
     n = size(A, 1)
     T_Base = precisions[end]
     unit_scale = one(S)
     if length(precisions) == 1 || n == 1
-        base, base_scale = _store(uplo == 'L' ? tril(A) : triu(A), T_Base, S)
+        base, base_scale = _store(_dense_triangle(A, uplo), T_Base, S)
         return C{T_Base, S}(
             nothing, nothing, nothing,
             unit_scale, base_scale, base, uplo, n

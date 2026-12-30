@@ -84,7 +84,8 @@ _tiled_ref(L, R, C) = 1.5 * Float64.(L) * Float64.(R) - 0.5 * Float64.(C)
             R = rand(rng, Float32, 3000, 3000) ./ 8
             S, B = TA.((R + transpose(R)) ./ 2), TB.(rand(rng, Float32, 3000, 4) ./ 8)
             Cd = _to_backend(AT, zeros(TC, 3000, 4))
-            NextLA.symm!('L', 'L', 1, _to_backend(AT, S), _to_backend(AT, B), 0, Cd)
+            # One slice: split-K sums short slices, which hides a narrow sum.
+            NextLA.SYMM_KERNEL!('L', 'L', 1, _to_backend(AT, S), _to_backend(AT, B), 0, Cd; split = 1)
             sync(Cd)
             symm_ok = _tiled_err(Array(Cd), Float64.(S) * Float64.(B)) < rtol
 

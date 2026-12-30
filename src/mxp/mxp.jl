@@ -9,11 +9,11 @@ module MixedPrecision
 using LinearAlgebra
 
 import ..NextLA: recgemm!, recsyrk!, potrf_recursive!, lu_recursive!,
-                 unified_rectrxm!, symm!
+                 unified_rectrxm!, symm!, gemmtr!
 
 using ..NextLA: _gemm_dispatch!, _syrk_dispatch!, _rec_split, unified_rec,
                 LU_BLOCK_SIZE, POTRF_BLOCK_SIZE, RECSYRK_PARALLEL_THRESHOLD, _BFloat16,
-                _symm_dims, _scale!, FullC
+                _symm_dims, _gemmtr_dims, _scale!, _tiled!, _untranspose, FullC
 
 abstract type AbstractMixedPrec{T} <: AbstractMatrix{T} end
 
@@ -31,6 +31,7 @@ include("trsm/rectrxm_mixed.jl")
 include("lu/reclu_mixedprec.jl")
 include("syrk/recsyrk_mixedprec.jl")
 include("symm/recsymm_mixedprec.jl")
+include("gemmtr/recgemmtr_mixedprec.jl")
 include("cholesky/recpotrf_mixedprec.jl")
 
 export FullMixedPrec, SymmMixedPrec, TriMixedPrec, TiledTriMixedPrec

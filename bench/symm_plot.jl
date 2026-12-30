@@ -5,7 +5,8 @@
 #
 #   julia bench/symm_plot.jl bench/results/symm_<time>.csv [out.svg] [gpu label]
 #
-#   PLOT_TYPE      element type to plot: Float16, Float32 or Float64   (Float32)
+#   PLOT_TYPE      element type to plot: Float16, Float32 or Float64   (Float32),
+#                  or the precisions of a mixed-precision SYMM, e.g. Float16/Float32
 #   PLOT_VALUES    1: print each bar's value on it   (off: hover for it)
 #   PLOT_BASELINE  routine to divide by   (cuBLAS SYMM or SYRKX if the CSV has it for
 #                  PLOT_TYPE, else cuBLAS GEMM f32acc, as for Float16, else cuBLAS GEMM).
@@ -33,14 +34,17 @@ const BASE = get(ENV, "PLOT_BASELINE") do
 end
 BASE in routines || error("no $BASE rows for $TYPE in $CSVFILE")
 const NEXTLA = "NextLA GEMM_ADD!" in routines ? "NextLA GEMM_ADD!" :
-               "NextLA gemmtr!" in routines ? "NextLA gemmtr!" : "NextLA SYMM_KERNEL!"
+               "NextLA gemmtr!" in routines ? "NextLA gemmtr!" :
+               "NextLA symm! mixed" in routines ? "NextLA symm! mixed" : "NextLA SYMM_KERNEL!"
 const OP     = NEXTLA == "NextLA GEMM_ADD!" ? "GEMM" : NEXTLA == "NextLA gemmtr!" ? "GEMMTR" : "SYMM"
 # Rows of the figure: SYMM's side, or GEMMTR's transa transb pair.
 const ROWCOL = "trans" in hdr ? "trans" : "side"
 BASELABEL = Dict("cuBLAS SYMM" => "cuBLAS", "cuBLAS SYRKX" => "cuBLAS SYRKX",
                  "cuBLAS GEMM f32acc" => "cuBLAS GEMM (FP32 accum.)",
                  "cuBLAS GEMM" => "cuBLAS GEMM")
-TYPELABEL = Dict("Float16" => "FP16", "Float32" => "FP32", "Float64" => "FP64")
+const PRECISIONS = split(TYPE, '/')
+const MIXED      = length(PRECISIONS) > 1
+fp(t) = replace(t, "Float" => "FP")
 
 # (side, shape, n) => (baseline min s, NextLA min s, NextLA rel err)
 data = Dict{Tuple{String,Symbol,Int},Vector{Float64}}()
@@ -70,7 +74,7 @@ sides = filter(s -> any(key -> key[1] == s && all(isfinite, data[key][1:2]), key
 # What each GEMMTR row computes.
 PRODUCT = Dict("NN" => "C = A·B", "NT" => "C = A·Bᵀ", "TN" => "C = Aᵀ·B", "TT" => "C = Aᵀ·Bᵀ")
 label(n) = n >= 16384 ? "$(n ÷ 1024)k" : string(n)
-tol = sqrt(eps(getfield(Base, Symbol(TYPE))))
+tol = maximum(t -> sqrt(eps(getfield(Base, Symbol(t)))), PRECISIONS)
 # only the shapes this CSV has
 shapes = [sh for sh in (:rect, :square) if any(key -> key[2] == sh, keys(data))]
 
@@ -88,10 +92,11 @@ line(x1, y1, x2, y2; stroke="#999", dash="", w=1) =
 
 p("""<svg xmlns="http://www.w3.org/2000/svg" width="$W" height="$H" viewBox="0 0 $W $H" font-family="Helvetica, Arial, sans-serif">""")
 p("""<rect width="100%" height="100%" fill="white"/>""")
-txt(W / 2, 32, "Runtime Ratio: $(get(BASELABEL, BASE, BASE)) vs. Julia $OP Implementation ($(get(TYPELABEL, TYPE, TYPE)))";
+txt(W / 2, 32, "Runtime Ratio: $(get(BASELABEL, BASE, BASE)) vs. Julia $OP Implementation ($(fp(TYPE)))";
     size=20, weight="bold")
 txt(W / 2, 56, "(Higher Values Indicate Better Julia Performance" *
-    (OP == "GEMMTR" && startswith(BASE, "cuBLAS GEMM") ? "; GEMM computes all of C, GEMMTR one triangle)" : ")");
+    (OP == "GEMMTR" && startswith(BASE, "cuBLAS GEMM") ? "; GEMM computes all of C, GEMMTR one triangle)" :
+     MIXED ? "; A stored in $(fp(TYPE)), off-diagonal blocks first; B, C and cuBLAS in $(fp(PRECISIONS[end])))" : ")");
     size=15, style="italic")
 
 y0 = H_TOP

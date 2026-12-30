@@ -12,15 +12,15 @@
     p = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Shared},
                     pointer(tile) + off * sizeof(Float32))
     v = unsafe_load(p, 1, Val(16))
-    return (v[1].value, v[2].value, v[3].value, v[4].value)
+    return NextLA.SVector(v[1].value, v[2].value, v[3].value, v[4].value)
 end
 
 # One 128-bit store (st.global.v4.f32) of four partial sums of split-K; see
 # NextLA._store_st4!. Aligned: W comes from the allocator (256-byte aligned), its
 # leading dimension is a whole number of blocks, and I - 1 is a multiple of 4.
-@inline function NextLA._store_st4!(W::CuDeviceArray{Float32, 3, CUDA.AS.Global}, I, J, gk,
-                                   v::NTuple{4, Float32})
-    off = (I - 1) + (J - 1) * size(W, 1) + (gk - 1) * size(W, 1) * size(W, 2)
+@inline function NextLA._store_st4!(W::CuDeviceArray{Float32, 3, CUDA.AS.Global}, I, J, slice,
+                                   v::NextLA.SVector{4, Float32})
+    off = (I - 1) + (J - 1) * size(W, 1) + (slice - 1) * size(W, 1) * size(W, 2)
     p = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},
                     pointer(W) + off * sizeof(Float32))
     unsafe_store!(p, (VecElement(v[1]), VecElement(v[2]), VecElement(v[3]), VecElement(v[4])),

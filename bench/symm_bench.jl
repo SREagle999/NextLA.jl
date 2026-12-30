@@ -7,6 +7,9 @@
 #   BENCH_TYPES       element types            (Float32)   e.g. Float16,Float32,Float64
 #                     Float16: cuBLAS has no SYMM; the baseline is cuBLAS GEMM with
 #                     Float32 accumulation, and the reference SYMM runs in Float32
+#                     A list joined by /, e.g. Float16/Float32, is mixed precision: A is
+#                     a SymmMixedPrec of those precisions, off-diagonal blocks first, and
+#                     B, C and the cuBLAS rows are in the last one
 #   BENCH_SIDES       L and/or R               (L,R)
 #   BENCH_BCOLS       B's other dimension k: a number, or n for square B   (n)
 #                     side L: B is n×k;  side R: B is k×n
@@ -17,12 +20,14 @@
 #
 # Cases too big for the GPU's free memory are skipped (e.g. Float64, square B, n = 32768 on 48 GB).
 #
-using NextLA, CUDA, LinearAlgebra, Printf
+using NextLA, NextLA.MixedPrecision, CUDA, LinearAlgebra, Printf
 using Dates: now, format
 
 _list(key, default) = String.(strip.(split(get(ENV, key, default), ',')))
 const SIZES      = parse.(Int, _list("BENCH_SIZES", "512,1024,2048,4096,8192"))
-const TYPES      = [getfield(Base, Symbol(t)) for t in _list("BENCH_TYPES", "Float32")]
+# The precisions of each run: one, or several for a mixed-precision A.
+const TYPES      = [DataType[getfield(Base, Symbol(t)) for t in split(ts, '/')]
+                    for ts in _list("BENCH_TYPES", "Float32")]
 const SIDES      = first.(_list("BENCH_SIDES", "L,R"))
 const BCOLS      = _list("BENCH_BCOLS", "n")
 const SECONDS    = parse(Float64, get(ENV, "BENCH_SECONDS", "1.0"))
@@ -32,16 +37,18 @@ const CSV        = get(ENV, "BENCH_CSV") do
 end
 
 # Seconds per call. One untimed call compiles; each sample waits for the GPU,
-# since a launch returns before the work is done.
-function sample(f)
-    f(); CUDA.synchronize()
+# since a launch returns before the work is done. sync waits for this task's stream;
+# mixed-precision symm! launches from several tasks, each with its own, and needs
+# CUDA.device_synchronize.
+function sample(f; sync = CUDA.synchronize)
+    f(); sync()
     times = Float64[]
     start = time_ns()
     while length(times) < 3 || (time_ns() - start < SECONDS * 1e9 && length(times) < 200)
-        CUDA.synchronize()
+        sync()
         t = time_ns()
         f()
-        CUDA.synchronize()
+        sync()
         push!(times, (time_ns() - t) / 1e9)
     end
     return sort!(times)
@@ -70,17 +77,21 @@ function gemm_ex!(::Type{Tc}, X, Y, C) where {Tc}
 end
 
 # Rough peak GPU bytes of one case: S and A, B, C, ref and the error check's
-# temporaries, and the Float32 copies a Float16 reference needs.
+# temporaries, and the Float32 copies a Float16 reference needs. A mixed-precision A
+# replaces the dense one once built, and is no bigger.
 function bytes_needed(::Type{T}, n, k) where {T}
     w = max(sizeof(T), 4)
     return 2sizeof(T) * n^2 + 6w * n * k + (T == Float16 ? 4 * (n^2 + n * k) : 0)
 end
 
-function run_case(io, ::Type{T}, side, n, k) where {T}
+function run_case(io, precisions::Vector{DataType}, side, n, k)
+    T = precisions[end]
+    mixed = length(precisions) > 1
+    typename = join(precisions, '/')
     bdims = side == 'L' ? (n, k) : (k, n)
     GC.gc(); CUDA.reclaim()   # else memory the pool keeps for reuse counts as used
     if bytes_needed(T, n, k) > 0.9 * CUDA.available_memory()
-        @printf("\n%s  side=%s  n=%d  B=%d×%d: skipped, too big for GPU memory\n", T, side, n, bdims...)
+        @printf("\n%s  side=%s  n=%d  B=%d×%d: skipped, too big for GPU memory\n", typename, side, n, bdims...)
         return nothing
     end
     CUDA.seed!(1)
@@ -109,39 +120,48 @@ function run_case(io, ::Type{T}, side, n, k) where {T}
 
     # Call the source kernel directly: symm! dispatches to cuBLAS for these types.
     # The first case is the baseline of the "vs" column.
-    nextla = ("NextLA SYMM_KERNEL!", () -> NextLA.SYMM_KERNEL!(side, uplo, α, A, B, β, C))
+    mixed && CUDA.unsafe_free!(A)
+    M = mixed ? SymmMixedPrec(S, uplo; precisions) : nothing
+    nextla = mixed ? ("NextLA symm! mixed", () -> NextLA.symm!(side, uplo, α, M, B, β, C)) :
+                     ("NextLA SYMM_KERNEL!", () -> NextLA.SYMM_KERNEL!(side, uplo, α, A, B, β, C))
     gemm = ("cuBLAS GEMM", T == Float16 ? () -> gemm_ex!(Float16, X, Y, C) :
                                           () -> CUDA.CUBLAS.gemm!('N', 'N', α, X, Y, β, C))
     cases = has_cublas_symm(T) ?
-        Any[("cuBLAS SYMM", () -> CUDA.CUBLAS.symm!(side, uplo, α, A, B, β, C)), nextla, gemm] :
+        Any[("cuBLAS SYMM", () -> CUDA.CUBLAS.symm!(side, uplo, α, S, B, β, C)), nextla, gemm] :
         Any[("cuBLAS GEMM f32acc", () -> gemm_ex!(Float32, X, Y, C)), nextla, gemm]
-    for R in REGS
+    # The parallel call goes last: once its tasks have opened their streams, waiting for the
+    # device takes longer. The sequential one uses this task's stream alone.
+    mixed && (cases = Any[cases[1], gemm,
+        ("NextLA symm! mixed seq", () -> NextLA.symm!(side, uplo, α, M, B, β, C; parallel = false)),
+        nextla])
+    for R in (mixed ? Int[] : REGS)
         push!(cases, ("NextLA regs=$R", () -> NextLA.SYMM_KERNEL!(side, uplo, α, A, B, β, C; regs=R)))
     end
     basename = cases[1][1]
 
     TAcc = T == Float16 ? Float32 : T      # as SYMM_KERNEL! accumulates
     regs, slices = NextLA._tiled_plan(CUDA.CUDABackend(), NextLA.FullC(), TAcc, bdims..., k)
-    @printf("\n%s  side=%s  n=%d  B=%d×%d  (default regs = %d, split = %d)\n", T, side, n,
-            bdims..., regs, slices)
+    @printf("\n%s  side=%s  n=%d  B=%d×%d%s\n", typename, side, n, bdims...,
+            mixed ? "" : "  (default regs = $regs, split = $slices)")
     @printf("  %-22s %12s %12s %10s %12s %9s\n",
             "routine", "min ms", "median ms", "GFLOP/s", "vs baseline", "rel err")
     flops = 2.0 * n^2 * k
     base = 0.0
-    tol = sqrt(eps(real(T)))
+    tol = maximum(sqrt ∘ eps, precisions)
     for (name, f) in cases
-        ts = sample(f)
+        fill!(C, T(NaN))     # beta = 0: whatever is in C must not show
+        ts = sample(f; sync = name == "NextLA symm! mixed" ? CUDA.device_synchronize : CUDA.synchronize)
         tmin, tmed = ts[1], ts[cld(end, 2)]
         name == basename && (base = tmin)
         err = relerr(C, ref)
         err < tol || @warn "$name is WRONG, ignore its speed" err
         @printf("  %-22s %12.3f %12.3f %10.1f %11.2fx %9.1e\n", name,
                 1e3tmin, 1e3tmed, flops / tmin / 1e9, tmin / base, err)
-        println(io, join((T, side, n, k, name, tmin, tmed, length(ts),
+        println(io, join((typename, side, n, k, name, tmin, tmed, length(ts),
                           flops / tmin / 1e9, basename, tmin / base, err), ','))
         flush(io)
     end
-    foreach(CUDA.unsafe_free!, (S, A, B, C, ref))
+    foreach(CUDA.unsafe_free!, mixed ? (S, B, C, ref) : (S, A, B, C, ref))
     return nothing
 end
 
@@ -155,9 +175,9 @@ function main()
     mkpath(dirname(abspath(CSV)))
     open(CSV, "w") do io
         println(io, "type,side,n,k,routine,min_s,median_s,samples,gflops,baseline,vs_baseline,rel_err")
-        for T in TYPES, kspec in BCOLS, side in SIDES, n in SIZES
+        for precisions in TYPES, kspec in BCOLS, side in SIDES, n in SIZES
             k = kspec == "n" ? n : parse(Int, kspec)
-            run_case(io, T, side, n, k)
+            run_case(io, precisions, side, n, k)
         end
     end
     println("\nSaved ", CSV)

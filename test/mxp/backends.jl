@@ -27,6 +27,9 @@ _mxpb_tol(precisions) = Float16 in precisions ? 1e-2 : 1e-4
                 @test _mxpb_err(reconstruct_matrix(SymmMixedPrec(dev(S), uplo; precisions)), S64) < tol
                 @test _mxpb_err(reconstruct_matrix(TriMixedPrec(dev(R), uplo; precisions)),
                                 _mxpb_tri(uplo, Float64.(R))) < tol
+                length(precisions) <= 2 && @test _mxpb_err(
+                    reconstruct_matrix(TiledTriMixedPrec(dev(R), uplo; precisions, threshold = 24)),
+                    _mxpb_tri(uplo, Float64.(R))) < tol
             end
         end
 
@@ -84,14 +87,12 @@ _mxpb_tol(precisions) = Float16 in precisions ? 1e-2 : 1e-4
             @test _mxpb_err(Bd, ref) < tol
         end
 
-        # No method yet: gemmtr! into a mixed-precision symmetric C.
-        length(precisions) > 1 && @testset "$label gemmtr! into SymmMixedPrec" begin
-            @test_broken begin
-                C = SymmMixedPrec(dev(S), 'L'; precisions)
-                A, B = rand(rng, Float32, n, 40), rand(rng, Float32, 40, n)
-                NextLA.gemmtr!('L', 'N', 'N', 1f0, dev(A), dev(B), 1f0, C)
-                _mxpb_err(tril(Array(reconstruct_matrix(C))), tril(Float64.(A) * Float64.(B) + S64)) < tol
-            end
+        @testset "$label gemmtr! into SymmMixedPrec uplo=$uplo" for uplo in ('L', 'U')
+            C = SymmMixedPrec(dev(S), uplo; precisions)
+            A, B = rand(rng, Float32, n, 40), rand(rng, Float32, 40, n)
+            NextLA.gemmtr!(uplo, 'N', 'N', 1f0, dev(A), dev(B), 1f0, C)
+            @test _mxpb_err(_mxpb_tri(uplo, Array(reconstruct_matrix(C))),
+                            _mxpb_tri(uplo, Float64.(A) * Float64.(B) + S64)) < tol
         end
     end
 end

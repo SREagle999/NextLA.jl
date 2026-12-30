@@ -47,15 +47,15 @@ end
 
 # C[block] := alpha * acc on work-item (i, j)'s share of the block that starts
 # after row I0 and column J0.
-@inline function _trmm_store!(C, acc::NTuple{PQ}, I0, J0, i, j, N, M, alpha, p::Val{P},
-                              q::Val) where {PQ, P}
-    ntuple(Val(PQ)) do s
-        I = I0 + _tile_row(i, (s - 1) % P + 1, p)
-        J = J0 + _tile_row(j, (s - 1) ÷ P + 1, q)
-        if I <= N && J <= M
-            @inbounds C[I, J] = alpha * acc[s]
+@inline function _trmm_store!(C, acc::SMatrix{P, Q}, I0, J0, i, j, N, M, alpha) where {P, Q}
+    _unrolled(Val(Q)) do b
+        _unrolled(Val(P)) do a
+            I = I0 + _tile_row(i, a, Val(P))
+            J = J0 + _tile_row(j, b, Val(Q))
+            if I <= N && J <= M
+                @inbounds C[I, J] = alpha * acc[a, b]
+            end
         end
-        nothing
     end
     return nothing
 end
@@ -96,8 +96,8 @@ end
     tile1 = @localmem TAcc (P * TILE_WG, TILE_WG)
     tile2 = @localmem TAcc (Q * TILE_WG, TILE_WG)
 
-    acc = @private NTuple{P * Q, TAcc} 1
-    @inbounds acc[1] = _tile_zeros(TAcc, Val(P * Q))
+    acc = @private SMatrix{P, Q, TAcc, P * Q} 1
+    @inbounds acc[1] = zero(eltype(acc))
 
     for t in tfirst:tlast
         # (r1, k1) and (r2, k2) are the entries of the tiles this work-item loads.
@@ -121,14 +121,14 @@ end
 
         @synchronize
 
-        @inbounds acc[1] = _tile_block(acc[1], tile1, tile2, i, j, Val(P), Val(Q))
+        @inbounds acc[1] = _tile_block(acc[1], tile1, tile2, i, j)
 
         @synchronize
     end
 
     I0 = (gi - 1) * P * TILE_WG
     J0 = (gj - 1) * Q * TILE_WG
-    @inbounds _trmm_store!(C, acc[1], I0, J0, i, j, N, M, alpha, Val(P), Val(Q))
+    @inbounds _trmm_store!(C, acc[1], I0, J0, i, j, N, M, alpha)
 end
 
 # Registers along T and along the other dimension of C. 16 is 8×16: 16×16 values

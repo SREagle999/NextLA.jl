@@ -70,6 +70,12 @@ _groups(region::TriangleC, m::Int, n::Int, S::Int, P::Int) = (_nblocks(region, m
     return lower ? (r + 1, c + 1) : (c + 1, r + 1)
 end
 
+# The rows and columns of C before that block, and its slice.
+@inline function _block_origin(region, gi, gj, n, S, split::Val)
+    bi, bj, slice = _block(region, gi, gj, n, S, split)
+    return (bi - 1) * S, (bj - 1) * S, slice
+end
+
 # C := beta*C on the region. beta == 0 overwrites, clearing any NaN.
 function _scale!(::FullC, beta, C::AbstractMatrix)
     if iszero(beta)
@@ -101,10 +107,16 @@ const TILE_WG = 16
 # would capture its reassigned locals, which allocates and does not compile for
 # a GPU.
 #
-# A work-item's running sums, acc, are a tuple: P×Q values stored by columns, only
-# ever indexed by constants (ntuple over a Val). That keeps them in registers. A
-# @private array, or a tuple indexed by a loop variable, can land in the GPU's
-# local memory instead: with arrays, symm! at R = 8 took twice as long on an L40S.
+# A work-item's running sums, acc, are an immutable SMatrix, indexed only by
+# constants (_unrolled, not a for loop). That keeps them in registers. A mutable
+# @private array, or an index only known at run time, can put them in the GPU's
+# local memory instead: with arrays, gemmtr! at R = 8 took twice as long on an L40S.
+
+# f(1), ..., f(N), with each index a constant to the compiler.
+@inline function _unrolled(f, ::Val{N}) where {N}
+    ntuple(q -> (f(q); nothing), Val(N))
+    return nothing
+end
 
 # The rows (columns) of the block that work-item i (j) owns: R of them, in runs of
 # `width` adjacent ones, the runs `stride` apart. R = 8: 4(i-1) .+ (1:4) and
@@ -129,26 +141,23 @@ end
 # of 16 bytes long. A backend with a 128-bit local load adds a method for its
 # local-memory arrays (ext/cuda/tiled_kernel.jl); LLVM does not merge the four
 # loads by itself.
-@inline _load_ld4(tile, row, k) = ntuple(q -> (@inbounds tile[row + q - 1, k]), Val(4))
+@inline _load_ld4(tile, row, k) = SVector(ntuple(q -> (@inbounds tile[row + q - 1, k]), Val(4)))
 
 # The R values of tile column k that belong to work-item i. Both tiles are stored
 # with the block's rows (tile1) or columns (tile2) down their rows.
 @inline function _tile_read(tile, i, k, r::Val{R}) where {R}
-    R < 4 && return ntuple(a -> (@inbounds tile[_tile_row(i, a, r), k]), Val(R))
+    R < 4 && return SVector(ntuple(a -> (@inbounds tile[_tile_row(i, a, r), k]), r))
     runs = ntuple(g -> _load_ld4(tile, _tile_row(i, 4g - 3, r), k), Val(R ÷ 4))
-    return ntuple(a -> runs[(a - 1) ÷ 4 + 1][(a - 1) % 4 + 1], Val(R))
+    return vcat(runs...)
 end
 
-@inline _tile_zeros(::Type{T}, ::Val{PQ}) where {T, PQ} = ntuple(_ -> zero(T), Val(PQ))
-
-# acc + a * transpose(b), with the P×Q acc stored by columns.
-@inline _tile_rank1(acc::NTuple{PQ}, a::NTuple{P}, b::NTuple) where {PQ, P} =
-    ntuple(q -> (@inbounds muladd(a[(q - 1) % P + 1], b[(q - 1) ÷ P + 1], acc[q])), Val(PQ))
-
-# acc + the sum over the tiles' k of a * transpose(b).
-@inline function _tile_block(acc, tile1, tile2, i, j, p::Val, q::Val)
+# acc + the sum over the tiles' k of a * transpose(b), for the P×Q share acc of
+# work-item (i, j).
+@inline function _tile_block(acc::SMatrix{P, Q}, tile1, tile2, i, j) where {P, Q}
     for k in 1:TILE_WG
-        acc = _tile_rank1(acc, _tile_read(tile1, i, k, p), _tile_read(tile2, j, k, q))
+        a = _tile_read(tile1, i, k, Val(P))
+        b = _tile_read(tile2, j, k, Val(Q))
+        acc = muladd.(a, transpose(b), acc)
     end
     return acc
 end
@@ -182,49 +191,48 @@ end
 
 # C[block] := alpha * acc + beta * C[block] on work-item (i, j)'s share of the
 # block that starts after row I0 and column J0.
-@inline function _tiled_store!(region, C, acc::NTuple{RR}, I0, J0, i, j, m, n, alpha, beta,
-                               r::Val{R}) where {RR, R}
-    ntuple(Val(RR)) do q
-        I = I0 + _tile_row(i, (q - 1) % R + 1, r)
-        J = J0 + _tile_row(j, (q - 1) ÷ R + 1, r)
-        if I <= m && J <= n && _in(region, I, J)
-            v = @inbounds alpha * acc[q]
-            # beta == 0 must not read C.
-            @inbounds C[I, J] = iszero(beta) ? v : muladd(beta, C[I, J], v)
+@inline function _tiled_store!(region, C, acc::SMatrix{R, R}, I0, J0, i, j, m, n,
+                               alpha, beta) where {R}
+    r = Val(R)
+    _unrolled(r) do b
+        _unrolled(r) do a
+            I = I0 + _tile_row(i, a, r)
+            J = J0 + _tile_row(j, b, r)
+            if I <= m && J <= n && _in(region, I, J)
+                v = @inbounds alpha * acc[a, b]
+                # beta == 0 must not read C.
+                @inbounds C[I, J] = iszero(beta) ? v : muladd(beta, C[I, J], v)
+            end
         end
-        nothing
     end
     return nothing
 end
 
-# W[I:I+3, J, gk] = v. A backend with a 128-bit global store adds a method
+# W[I:I+3, J, slice] = v. A backend with a 128-bit global store adds a method
 # (ext/cuda/tiled_kernel.jl): W's rows are padded to whole blocks, so I - 1 is a
 # multiple of 4 and the four rows exist.
-@inline function _store_st4!(W, I, J, gk, v::NTuple{4})
-    ntuple(q -> (@inbounds W[I + q - 1, J, gk] = v[q]; nothing), Val(4))
-    return nothing
-end
+@inline _store_st4!(W, I, J, slice, v::SVector{4}) =
+    _unrolled(q -> (@inbounds W[I + q - 1, J, slice] = v[q]), Val(4))
 
-# Split-K: the partial sum of one slice of K, unscaled, into W[:, :, gk]. W has
+# Split-K: the partial sum of one slice of K, unscaled, into W[:, :, slice]. W has
 # a row for every row of every block (padded past m), so the runs of 4 adjacent
 # rows a work-item owns go out as single stores; only columns past n are skipped.
 # The region is applied by tiled_reduce!.
-@inline function _tile_store_partial!(W, acc::NTuple{RR}, I0, J0, i, j, n, gk,
-                                      r::Val{R}) where {RR, R}
-    if R < 4
-        ntuple(Val(RR)) do q
-            I = I0 + _tile_row(i, (q - 1) % R + 1, r)
-            J = J0 + _tile_row(j, (q - 1) ÷ R + 1, r)
-            J <= n && (@inbounds W[I, J, gk] = acc[q])
-            nothing
-        end
-    else
-        ntuple(Val(RR ÷ 4)) do g                # the g-th run of 4 in acc
-            q = 4g - 3
-            I = I0 + _tile_row(i, (q - 1) % R + 1, r)
-            J = J0 + _tile_row(j, (q - 1) ÷ R + 1, r)
-            J <= n && @inbounds _store_st4!(W, I, J, gk, (acc[q], acc[q+1], acc[q+2], acc[q+3]))
-            nothing
+@inline function _tile_store_partial!(W, acc::SMatrix{R, R}, I0, J0, i, j, n, slice) where {R}
+    r = Val(R)
+    _unrolled(r) do b
+        J = J0 + _tile_row(j, b, r)
+        J <= n || return
+        if R < 4
+            _unrolled(r) do a
+                @inbounds W[I0 + _tile_row(i, a, r), J, slice] = acc[a, b]
+            end
+        else
+            _unrolled(Val(R ÷ 4)) do g
+                a = 4g - 3                      # the first row of acc's g-th run of 4
+                v = @inbounds SVector(acc[a, b], acc[a + 1, b], acc[a + 2, b], acc[a + 3, b])
+                _store_st4!(W, I0 + _tile_row(i, a, r), J, slice, v)
+            end
         end
     end
     return nothing
@@ -245,10 +253,10 @@ blocks of a triangle are computed whole and stored masked.
 The tiles are loaded with work-items TILE_WG apart in the block (`_tile_load!`),
 so that neighbouring work-items read neighbouring addresses of A and B. A
 symmetric operand is mirrored during the load. For the multiply, work-item i owns
-other rows: runs of 4 adjacent ones (`_tile_own`), so that on CUDA one 128-bit load (ld.shared.v4) fetches
-four of them (`_load_ld4`): at R = 8, 4 loads per k instead of 16. Split-K partial
-sums go out the same way, 4 rows per 128-bit store (`_store_st4!`). Other backends
-do the four loads or stores one by one.
+other rows: runs of 4 adjacent ones (`_tile_own`), so that on CUDA one 128-bit load
+(ld.shared.v4) fetches four of them (`_load_ld4`): at R = 8, 4 loads per k instead
+of 16. Split-K partial sums go out the same way, 4 rows per 128-bit store
+(`_store_st4!`). Other backends do the four loads or stores one by one.
 
 With `split` (split-K) they also run over slices of K: the K-tiles are cut into
 slices of tps tiles, a workgroup sums over one slice only, and writes its unscaled
@@ -270,34 +278,33 @@ survive one on the CPU backend.
     tile1 = @localmem TAcc (R * TILE_WG + _tile_pad(formA, Val(false)), TILE_WG)
     tile2 = @localmem TAcc (R * TILE_WG + _tile_pad(formB, Val(true)), TILE_WG)
 
-    acc = @private NTuple{R * R, TAcc} 1
-    @inbounds acc[1] = _tile_zeros(TAcc, Val(R * R))
+    # The one element is the whole SMatrix: @private carries it over a @synchronize.
+    acc = @private SMatrix{R, R, TAcc, R * R} 1
+    @inbounds acc[1] = zero(eltype(acc))
 
     # Every workgroup runs tps iterations: the bounds of a loop holding a
     # @synchronize must not depend on the group on the CPU backend. Tiles past k
     # (in the last slice) load as zeros.
     for tt in 0:(tps - 1)
-        bi, bj, gk = _block(region, gi, gj, n, R * TILE_WG, Val(split))
-        k0 = ((gk - 1) * tps + tt) * TILE_WG
-        _tile_load!(tile1, A, formA, Val(false), (bi - 1) * R * TILE_WG, k0, i, j, m, k, Val(R))
-        _tile_load!(tile2, B, formB, Val(true), (bj - 1) * R * TILE_WG, k0, i, j, n, k, Val(R))
+        I0, J0, slice = _block_origin(region, gi, gj, n, R * TILE_WG, Val(split))
+        k0 = ((slice - 1) * tps + tt) * TILE_WG
+        _tile_load!(tile1, A, formA, Val(false), I0, k0, i, j, m, k, Val(R))
+        _tile_load!(tile2, B, formB, Val(true), J0, k0, i, j, n, k, Val(R))
 
         @synchronize
 
-        @inbounds acc[1] = _tile_block(acc[1], tile1, tile2, i, j, Val(R), Val(R))
+        @inbounds acc[1] = _tile_block(acc[1], tile1, tile2, i, j)
 
         @synchronize
     end
 
-    bi, bj, gk = _block(region, gi, gj, n, R * TILE_WG, Val(split))
-    I0 = (bi - 1) * R * TILE_WG
-    J0 = (bj - 1) * R * TILE_WG
+    I0, J0, slice = _block_origin(region, gi, gj, n, R * TILE_WG, Val(split))
     if split
         # @inline at the call: without it the store stays a call, and the
         # R² accumulators go to it through local memory.
-        @inbounds @inline _tile_store_partial!(W, acc[1], I0, J0, i, j, n, gk, Val(R))
+        @inbounds @inline _tile_store_partial!(W, acc[1], I0, J0, i, j, n, slice)
     else
-        @inbounds @inline _tiled_store!(region, C, acc[1], I0, J0, i, j, m, n, alpha, beta, Val(R))
+        @inbounds @inline _tiled_store!(region, C, acc[1], I0, J0, i, j, m, n, alpha, beta)
     end
 end
 
@@ -410,7 +417,7 @@ function _tiled!(region, formA::Val, formB::Val, alpha, A, B, beta, C, m::Int, n
     # The tiles would take 64 KiB of local memory, more than GPUs allow.
     R == 8 && sizeof(TAcc) > 8 &&
         throw(ArgumentError("regs = 8 needs elements of at most 8 bytes, got $TAcc"))
-    R == 2 && return _tiled_launch!(region, formA, formB, alpha, A, B, beta, C, m, n, k, TAcc, Val(2), P)
-    R == 4 && return _tiled_launch!(region, formA, formB, alpha, A, B, beta, C, m, n, k, TAcc, Val(4), P)
-    return _tiled_launch!(region, formA, formB, alpha, A, B, beta, C, m, n, k, TAcc, Val(8), P)
+    # A dynamic dispatch, so that only the R in use is compiled.
+    _tiled_launch!(region, formA, formB, alpha, A, B, beta, C, m, n, k, TAcc, Val(R), P)
+    return C
 end

@@ -344,7 +344,7 @@ uuid = "ca575930-c2e3-43a9-ace4-1e988b2c1908"
 version = "1.3.0"
 
 [[deps.NextLA]]
-deps = ["KernelAbstractions", "LinearAlgebra", "Random"]
+deps = ["KernelAbstractions", "LinearAlgebra", "Random", "StaticArrays"]
 path = ".."
 uuid = "d37ed344-79c4-486d-9307-6d11355a15a3"
 version = "0.2.3"
