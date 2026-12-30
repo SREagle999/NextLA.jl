@@ -187,17 +187,19 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
 
         # All-BFloat16 accumulates in Float32: summing 300 terms in BFloat16
         # would miss by more than the tolerance. GPU only: BFloat16 arithmetic
-        # comes from BFloat16s, which the GPU package loads.
+        # comes from BFloat16s, which the GPU package loads. Convert on the
+        # device: Julia 1.12 can abort compiling a vectorized host conversion.
         if name != "CPU" && isdefined(Core, :BFloat16)
             @testset "[$name] symm! BFloat16" begin
                 T = Core.BFloat16
-                S, B, C = map(X -> T.(X), _symm_case(Float32, 'L', 300, 4))
-                expected = _symm_expected('L', 1f0, Float32.(S), Float32.(B), 1f0, Float32.(C))
-                Cd = _to_backend(AT, copy(C))
-                NextLA.symm!('L', 'L', T(1f0), _to_backend(AT, _symm_poisoned('L', S)),
-                             _to_backend(AT, B), T(1f0), Cd)
+                S, B, C = _symm_case(Float32, 'L', 300, 4)
+                bf16(X) = T.(_to_backend(AT, X))
+                wide(X) = Array(Float32.(X))
+                Ad, Bd, Cd = bf16(_symm_poisoned('L', S)), bf16(B), bf16(C)
+                expected = _symm_expected('L', 1f0, wide(bf16(S)), wide(Bd), 1f0, wide(Cd))
+                NextLA.symm!('L', 'L', T(1f0), Ad, Bd, T(1f0), Cd)
                 sync(Cd)
-                @test isapprox(Float32.(Array(Cd)), expected; rtol = 1f-2)
+                @test isapprox(wide(Cd), expected; rtol = 1f-2)
             end
         end
 
