@@ -52,4 +52,5 @@ end
 
 include("symm.jl")
 include("gemmtr.jl")
+include("tiled.jl")
 include("ptrmm.jl")

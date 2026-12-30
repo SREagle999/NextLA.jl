@@ -54,8 +54,9 @@ end
 
 # A triangle: its blocks in one dimension, the slices in the other.
 _groups(region::TriangleC, m::Int, n::Int, S::Int, P::Int) = (_nblocks(region, m, n, S), P)
-@inline _block(::TriangleC{lower}, gi, gj, n, S, ::Val) where {lower} =
-    (_triangle_block(gi, Val(lower))..., gj)
+# Without split the slice is a constant 1, which the compiler cannot tell from gj.
+@inline _block(::TriangleC{lower}, gi, gj, n, S, ::Val{split}) where {lower, split} =
+    (_triangle_block(gi, Val(lower))..., split ? gj : 1)
 
 # Block (bi, bj), 1-based, of the g-th block of the lower triangle of blocks, in
 # rows: (1,1), (2,1), (2,2), (3,1), ... The upper triangle is its transpose.

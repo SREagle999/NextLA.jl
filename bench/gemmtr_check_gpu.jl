@@ -4,6 +4,7 @@ println("GPU: ", CUDA.name(CUDA.device()))
 # First, before any check compiles these kernels: @device_code_ptx sees only
 # what it compiles. The FP32 tiled kernel per regs and trans pair.
 for R in (2, 4, 8), (ta, tb) in (('N', 'N'), ('N', 'T'), ('T', 'N'))
+    CUDA.seed!(1)
     A = CUDA.rand(Float32, 512, 512); B = CUDA.rand(Float32, 512, 512); C = CUDA.rand(Float32, 512, 512)
     io = IOBuffer()
     CUDA.@device_code_ptx io = io NextLA.GEMMTR_KERNEL!('L', ta, tb, 1f0, A, B, 0f0, C; regs = R, split = 1)

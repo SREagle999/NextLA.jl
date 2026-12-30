@@ -4,6 +4,7 @@ println("GPU: ", CUDA.name(CUDA.device()))
 # First, before any check compiles these kernels: @device_code_ptx sees only
 # what it compiles. Local-memory loads in the PTX of the FP32 kernels, per regs.
 for R in (2, 4, 8)
+    CUDA.seed!(1)
     A = CUDA.rand(Float32, 512, 512); B = CUDA.rand(Float32, 512, 512); C = similar(B)
     io = IOBuffer()
     CUDA.@device_code_ptx io = io NextLA.SYMM_KERNEL!('L', 'L', 1f0, A, B, 0f0, C; regs = R, split = 1)

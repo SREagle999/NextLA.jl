@@ -33,6 +33,7 @@ function main()
         println(io, "trans,n,k,regs,split,min_s,gflops,default")
         for (trans, n, k) in CASES
             ta, tb = trans[1], trans[2]
+            CUDA.seed!(1)
             A = ta == 'N' ? CUDA.rand(Float32, n, k) : CUDA.rand(Float32, k, n)
             B = tb == 'N' ? CUDA.rand(Float32, k, n) : CUDA.rand(Float32, n, k)
             C = CUDA.zeros(Float32, n, n)

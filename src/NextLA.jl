@@ -94,11 +94,12 @@ include("axpy.jl")
 include("pemv.jl")
 include("ttmqr.jl")
 include("ttqrt.jl")
-include("mxp/mxp.jl")
 include("tiled.jl")
 include("symm.jl")
 include("gemmtr.jl")
 include("ptrmm.jl")
+# After symm.jl: MixedPrecision adds a method to symm!.
+include("mxp/mxp.jl")
 include("pgemm.jl")
 
 end
