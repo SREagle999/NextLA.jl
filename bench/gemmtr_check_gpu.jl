@@ -23,7 +23,7 @@ for R in (2, 4, 8), (ta, tb) in (('N', 'N'), ('N', 'T'), ('T', 'N'))
         cap = CUDA.capability(CUDA.device())
         f = tempname() * ".ptx"
         write(f, ptx)
-        mr = NextLA._symm_maxregs(Float32, R)
+        mr = NextLA._tile_maxregs(Float32, R)
         capflag = mr === nothing ? String[] : ["--maxrregcount=$mr"]
         # ptxas -v reports on stderr: capture both streams, not Julia's stdout.
         buf = IOBuffer()

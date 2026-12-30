@@ -87,7 +87,9 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
 
         @testset "[$name] SYMM_KERNEL! rejects bad regs" begin
             A, B, C = (_to_backend(AT, rand(Float32, 4, 4)) for _ in 1:3)
-            @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1f0, A, B, 0f0, C; regs = 3)
+            for regs in (0, 3)
+                @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1f0, A, B, 0f0, C; regs)
+            end
             if f64
                 A, B, C = (_to_backend(AT, rand(ComplexF64, 4, 4)) for _ in 1:3)
                 @test_throws ArgumentError NextLA.SYMM_KERNEL!('L', 'L', 1, A, B, 0, C; regs = 8)
@@ -181,6 +183,22 @@ _symm_tol(::Type{T}) where {T} = sqrt(eps(real(T)))
             NextLA.symm!('L', 'U', Float16(1), Ad, Bd, Float16(1), Cd)
             sync(Cd)
             @test isapprox(Float32.(Array(Cd)), expected; rtol = 1f-2)
+        end
+
+        # All-BFloat16 accumulates in Float32: summing 300 terms in BFloat16
+        # would miss by more than the tolerance. GPU only: BFloat16 arithmetic
+        # comes from BFloat16s, which the GPU package loads.
+        if name != "CPU" && isdefined(Core, :BFloat16)
+            @testset "[$name] symm! BFloat16" begin
+                T = Core.BFloat16
+                S, B, C = map(X -> T.(X), _symm_case(Float32, 'L', 300, 4))
+                expected = _symm_expected('L', 1f0, Float32.(S), Float32.(B), 1f0, Float32.(C))
+                Cd = _to_backend(AT, copy(C))
+                NextLA.symm!('L', 'L', T(1f0), _to_backend(AT, _symm_poisoned('L', S)),
+                             _to_backend(AT, B), T(1f0), Cd)
+                sync(Cd)
+                @test isapprox(Float32.(Array(Cd)), expected; rtol = 1f-2)
+            end
         end
 
         @testset "[$name] rejects bad arguments" begin

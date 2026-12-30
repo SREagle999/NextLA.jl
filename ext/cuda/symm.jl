@@ -1,11 +1,7 @@
 # Symmetric matrix-matrix multiply on CUDA.
 #
-# The four BLAS element types go to cuBLAS's xSYMM. Anything else (Float16,
-# mixed types) takes NextLA's generic path: a recursive split into cuBLAS GEMMs,
-# with a symmetric pack at the leaves (src/symm.jl).
-#
-# symm! reaches this method at its leaves, so on CUDA the recursive driver is
-# GEMM off the diagonal and cuBLAS SYMM on it.
+# Not included by NextLACUDAExt: symm! runs NextLA's own kernel (src/symm.jl).
+# Including this file would send the four BLAS element types to cuBLAS's xSYMM.
 
 function NextLA.symm!(side::Char,
                       uplo::Char,

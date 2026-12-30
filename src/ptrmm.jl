@@ -4,7 +4,7 @@ export ptrmm!, TRMM_KERNEL!
 # KernelAbstractions only: no BLAS or vendor library is called (trmm! in
 # trsm/trmm.jl is the one that routes to those).
 #
-# It builds on symm!'s tiled kernel: A's other triangle loads as zeros, and each
+# It builds on the tiled kernel of tiled.jl: A's other triangle loads as zeros, and each
 # workgroup skips the tiles of A that are zero throughout, half the work.
 
 # Validates and returns (m, n): B and C are m×n.
@@ -45,25 +45,15 @@ end
     return g === nothing ? KernelAbstractions.__index_Group_NTuple(ctx) : Tuple(g)
 end
 
-# acc += a * transpose(b), with the P×Q acc stored by columns.
-@inline _trmm_rank1(acc::NTuple{PQ}, a::NTuple{P}, b::NTuple) where {PQ, P} =
-    ntuple(q -> (@inbounds muladd(a[(q - 1) % P + 1], b[(q - 1) ÷ P + 1], acc[q])), Val(PQ))
-
-@inline function _trmm_block(acc, tile1, tile2, i, j, p::Val, q::Val)
-    for k in 1:SYMM_WG
-        acc = _trmm_rank1(acc, _symm_tile(tile1, i, k, p), _symm_tile(tile2, j, k, q))
-    end
-    return acc
-end
-
-@inline function _trmm_store!(C, acc::NTuple{PQ}, I0, J0, N, M, alpha, ::Val{P}) where {PQ, P}
-    ntuple(Val(PQ)) do q
-        I = I0 + ((q - 1) % P) * SYMM_WG
-        J = J0 + ((q - 1) ÷ P) * SYMM_WG
+# C[block] := alpha * acc on work-item (i, j)'s share of the block that starts
+# after row I0 and column J0.
+@inline function _trmm_store!(C, acc, I0, J0, i, j, N, M, alpha, p::Val{P}, q::Val{Q}) where {P, Q}
+    for b in 1:Q, a in 1:P
+        I = I0 + _tile_row(i, a, p)
+        J = J0 + _tile_row(j, b, q)
         if I <= N && J <= M
-            @inbounds C[I, J] = alpha * acc[q]
+            @inbounds C[I, J] = alpha * acc[a, b]
         end
-        nothing
     end
     return nothing
 end
@@ -72,7 +62,7 @@ end
 #   left:  C (N×M) = alpha * T (N×N) * B,  K = N
 #   right: C (N×M) = alpha * B * T (M×M),  K = M
 #
-# The tiling is symm_kernel!'s, whose comments explain it, with P×Q registers per
+# The tiling is tiled_kernel!'s, whose comments explain it, with P×Q registers per
 # work-item instead of R×R. The differences, all for global memory bandwidth and
 # load balance, which bound the speed:
 #
@@ -99,44 +89,46 @@ end
     @uniform gj     = left ? fr : tri
     @uniform RT     = left ? P : Q
     @uniform tfirst = head ? 0 : (tri - 1) * RT
-    @uniform tlast  = (head ? min(tri * RT, cld(K, SYMM_WG)) : cld(K, SYMM_WG)) - 1
+    @uniform tlast  = (head ? min(tri * RT, cld(K, TILE_WG)) : cld(K, TILE_WG)) - 1
 
-    tile1 = @localmem TAcc (P * SYMM_WG, SYMM_WG)
-    tile2 = @localmem TAcc (Q * SYMM_WG, SYMM_WG)
+    tile1 = @localmem TAcc (P * TILE_WG, TILE_WG)
+    tile2 = @localmem TAcc (Q * TILE_WG, TILE_WG)
 
-    acc = @private NTuple{P * Q, TAcc} 1
-    @inbounds acc[1] = _symm_zeros(TAcc, Val(P * Q))
+    acc = @private TAcc (P, Q)
+    a = @private TAcc (P,)
+    b = @private TAcc (1, Q)
+    fill!(acc, zero(TAcc))
 
     for t in tfirst:tlast
         # (r1, k1) and (r2, k2) are the entries of the tiles this work-item loads.
         r1, k1 = left && trans != 'N' ? (j, i) : (i, j)
-        I0 = (gi - 1) * P * SYMM_WG + r1
-        k  = t * SYMM_WG + k1
+        I0 = (gi - 1) * P * TILE_WG + r1
+        k  = t * TILE_WG + k1
         for r in 0:(P - 1)
-            I = I0 + r * SYMM_WG
-            @inbounds tile1[r1 + r * SYMM_WG, k1] = (I <= N && k <= K) ?
+            I = I0 + r * TILE_WG
+            @inbounds tile1[r1 + r * TILE_WG, k1] = (I <= N && k <= K) ?
                 TAcc(left ? _tri_at(A, I, k, lower, trans, unit) : B[I, k]) : zero(TAcc)
         end
 
         r2, k2 = !left && trans != 'N' ? (i, j) : (j, i)
-        J0 = (gj - 1) * Q * SYMM_WG + r2
-        k  = t * SYMM_WG + k2
+        J0 = (gj - 1) * Q * TILE_WG + r2
+        k  = t * TILE_WG + k2
         for r in 0:(Q - 1)
-            J = J0 + r * SYMM_WG
-            @inbounds tile2[r2 + r * SYMM_WG, k2] = (J <= M && k <= K) ?
+            J = J0 + r * TILE_WG
+            @inbounds tile2[r2 + r * TILE_WG, k2] = (J <= M && k <= K) ?
                 TAcc(left ? B[k, J] : _tri_at(A, k, J, lower, trans, unit)) : zero(TAcc)
         end
 
         @synchronize
 
-        @inbounds acc[1] = _trmm_block(acc[1], tile1, tile2, i, j, Val(P), Val(Q))
+        _tile_block!(acc, a, b, tile1, tile2, i, j, Val(P), Val(Q))
 
         @synchronize
     end
 
-    I0 = (gi - 1) * P * SYMM_WG + i
-    J0 = (gj - 1) * Q * SYMM_WG + j
-    @inbounds _trmm_store!(C, acc[1], I0, J0, N, M, alpha, Val(P))
+    I0 = (gi - 1) * P * TILE_WG
+    J0 = (gj - 1) * Q * TILE_WG
+    _trmm_store!(C, acc, I0, J0, i, j, N, M, alpha, Val(P), Val(Q))
 end
 
 # Registers along T and along the other dimension of C. 16 is 8×16: 16×16 values
@@ -156,7 +148,7 @@ function _trmm_regs(backend, ::Type{T}, nfree::Int, ntri::Int) where {T}
     rmax = sizeof(T) <= 4 && !(backend isa KernelAbstractions.CPU) ? 16 : 4
     for R in (16, 8, 4)
         rt, rf = _trmm_shape(R)
-        groups = cld(nfree, rf * SYMM_WG) * cld(ntri, rt * SYMM_WG)
+        groups = cld(nfree, rf * TILE_WG) * cld(ntri, rt * TILE_WG)
         R <= rmax && groups >= (T == Float64 ? 1024 : TRMM_MIN_GROUPS) && return R
     end
     return 2
@@ -167,15 +159,15 @@ function _trmm_launch!(side::Char, uplo::Char, transa::Char, diag::Char, alpha, 
     left = side == 'L'
     rt, rf = _trmm_shape(R)
     P, Q = left ? (rt, rf) : (rf, rt)
-    ntri  = cld(left ? m : n, rt * SYMM_WG)           # workgroups along T
-    nfree = cld(left ? n : m, rf * SYMM_WG)
+    ntri  = cld(left ? m : n, rt * TILE_WG)           # workgroups along T
+    nfree = cld(left ? n : m, rf * TILE_WG)
     lower = (uplo == 'L') == (transa == 'N')          # of op(A)
     # Real 'C' is 'T': do not compile it twice.
     trans = transa == 'C' && eltype(A) <: Real ? 'T' : transa
-    trmm_kernel!(KernelAbstractions.get_backend(C), (SYMM_WG, SYMM_WG))(
+    trmm_kernel!(KernelAbstractions.get_backend(C), (TILE_WG, TILE_WG))(
         C, A, B, m, size(A, 1), n, ntri, TAcc, TAcc(alpha),
         Val(left), Val(lower), Val(trans), Val(diag == 'U'), Val(P), Val(Q);
-        ndrange = (nfree * SYMM_WG, ntri * SYMM_WG))
+        ndrange = (nfree * TILE_WG, ntri * TILE_WG))
     return C
 end
 

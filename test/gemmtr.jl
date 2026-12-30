@@ -170,15 +170,16 @@ const _GEMMTR_TRANS = [(ta, tb) for ta in ('N', 'T', 'C') for tb in ('N', 'T', '
         # The g-th block, g = 1, 2, ..., walks the lower triangle of blocks by
         # rows, each block once; upper is its transpose.
         nb = 120
-        lower = [NextLA._gemmtr_bij(g, Val(true)) for g in 1:(nb * (nb + 1) ÷ 2)]
+        lower = [NextLA._triangle_block(g, Val(true)) for g in 1:(nb * (nb + 1) ÷ 2)]
         @test lower == [(r, c) for r in 1:nb for c in 1:r]
-        @test [NextLA._gemmtr_bij(g, Val(false)) for g in 1:length(lower)] == reverse.(lower)
+        @test [NextLA._triangle_block(g, Val(false)) for g in 1:length(lower)] == reverse.(lower)
     end
 
     @testset "plan" begin
         cpu = NextLA.KernelAbstractions.CPU()
-        @test NextLA._gemmtr_groups(2048, 8) == 136           # 16 blocks a side
-        @test last(NextLA._gemmtr_plan(cpu, Float32, 4096, 4096)) == 1
+        region = NextLA.TriangleC{true}()
+        @test NextLA._nblocks(region, 2048, 2048, 128) == 136   # 16 blocks a side
+        @test last(NextLA._tiled_plan(cpu, region, Float32, 4096, 4096, 4096)) == 1
     end
 
     @testset "CPU reversed views" begin

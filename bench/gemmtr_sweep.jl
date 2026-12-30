@@ -1,5 +1,5 @@
 # Time GEMMTR_KERNEL! at every forced (regs, split) per case, to set its plan
-# (_gemmtr_plan) from measurements. FP32, uplo = 'L', beta = 0.
+# (_tiled_plan) from measurements. FP32, uplo = 'L', beta = 0.
 #
 #   julia --project=bench bench/gemmtr_sweep.jl       (on a GPU node)
 #
@@ -38,12 +38,12 @@ function main()
             C = CUDA.zeros(Float32, n, n)
             flops = 1.0 * n * (n + 1) * k
             tg = tmin(() -> CUDA.CUBLAS.gemm!(ta, tb, 1f0, A, B, 0f0, C))
-            plan = NextLA._gemmtr_plan(CUDA.CUDABackend(), Float32, n, k)
+            plan = NextLA._tiled_plan(CUDA.CUDABackend(), NextLA.TriangleC{true}(), Float32, n, n, k)
             td = tmin(() -> NextLA.gemmtr!('L', ta, tb, 1f0, A, B, 0f0, C))
             println(io, join((trans, n, k, plan..., td, flops / td / 1e9, 1), ','))
             best = (Inf, 0, 0)
             for (R, P) in CONFIGS
-                cld(k, NextLA.SYMM_WG) >= P || continue
+                cld(k, NextLA.TILE_WG) >= P || continue
                 t = tmin(() -> NextLA.GEMMTR_KERNEL!('L', ta, tb, 1f0, A, B, 0f0, C; regs = R, split = P))
                 println(io, join((trans, n, k, R, P, t, flops / t / 1e9, 0), ','))
                 t < best[1] && (best = (t, R, P))

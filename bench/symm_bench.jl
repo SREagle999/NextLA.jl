@@ -120,8 +120,10 @@ function run_case(io, ::Type{T}, side, n, k) where {T}
     end
     basename = cases[1][1]
 
-    @printf("\n%s  side=%s  n=%d  B=%d×%d  (default regs = %d)\n", T, side, n, bdims...,
-            NextLA._symm_regs(CUDA.CUDABackend(), T, bdims...))
+    TAcc = T == Float16 ? Float32 : T      # as SYMM_KERNEL! accumulates
+    regs, slices = NextLA._tiled_plan(CUDA.CUDABackend(), NextLA.FullC(), TAcc, bdims..., k)
+    @printf("\n%s  side=%s  n=%d  B=%d×%d  (default regs = %d, split = %d)\n", T, side, n,
+            bdims..., regs, slices)
     @printf("  %-22s %12s %12s %10s %12s %9s\n",
             "routine", "min ms", "median ms", "GFLOP/s", "vs baseline", "rel err")
     flops = 2.0 * n^2 * k

@@ -99,11 +99,12 @@ function _check_matmul_dims(A, B, C)
     return nothing
 end
 
-# Accumulating a Float16 product in Float16 loses the running sum and can
-# overflow part way, so with all three Float16 the kernel keeps its tiles and sum
-# in Float32 and rounds once, on store; a result beyond floatmax(Float16) is Inf.
+# Accumulating in Float16 or BFloat16 loses the running sum (and Float16 can
+# overflow part way), so with all three of one such type the kernel keeps its
+# tiles and sum in Float32 and rounds once, on store; a result beyond floatmax of
+# that type is Inf.
 @inline _needs_wide_accum(A, B, C) =
-    eltype(A) == Float16 && eltype(B) == Float16 && eltype(C) == Float16
+    eltype(A) == eltype(B) == eltype(C) && eltype(C) in (Float16, _BFloat16)
 
 function _matmul_launch!(output, in1, in2, N, R, M, alpha)
     backend = get_backend(output)

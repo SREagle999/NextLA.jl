@@ -26,7 +26,7 @@ for R in (2, 4, 8)
         cap = CUDA.capability(CUDA.device())
         f = tempname() * ".ptx"
         write(f, ptx)
-        cap8 = R == 8 ? ["--maxrregcount=128"] : String[]    # as _symm_maxregs
+        cap8 = R == 8 ? ["--maxrregcount=128"] : String[]    # as _tile_maxregs
         info = read(pipeline(`$(jll.ptxas()) -arch=sm_$(cap.major)$(cap.minor) -c -v $cap8 $f -o /dev/null`;
                              stderr = stdout), String)
         rm(f; force = true)
